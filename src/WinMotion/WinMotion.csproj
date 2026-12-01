@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>WinMotion</RootNamespace>
+    <AssemblyName>WinMotion</AssemblyName>
+    <Version>0.9.51</Version>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Product>WinMotion</Product>
+    <Description>macOS-style smooth window animations for Windows 11</Description>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- the manifest is what actually guarantees the mode: see app.manifest -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- WinForms asks for the DPI mode to live in code only. That advice assumes the
+         process gets to choose: Windows locks awareness at creation, so a parent that
+         is DPI-unaware pins us to 96 DPI and every coordinate is virtualised. The
+         manifest is the only form that survives being launched by a script. -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <ApplicationDefaultFont>Microsoft Sans Serif, 9pt</ApplicationDefaultFont>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <!-- UIAutomationClient (System.Windows.Automation) lives in the full desktop ref set -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+  </ItemGroup>
+
+  <!-- the "体验动画" button launches the demo exe from the app's own folder -->
+  <ItemGroup>
+    <ProjectReference Include="..\WinMotionDemo\WinMotionDemo.csproj" />
+  </ItemGroup>
+
+</Project>

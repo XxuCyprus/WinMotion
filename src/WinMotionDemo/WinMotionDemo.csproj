@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>WinMotionDemo</RootNamespace>
+    <AssemblyName>WinMotionDemo</AssemblyName>
+    <!-- Same mark as the app: this window shows up on the taskbar (it is what the
+         minimize animation flies to), and a generic icon there made the demo look
+         like a stray process rather than a WinMotion window. -->
+    <ApplicationIcon>..\WinMotion\app.ico</ApplicationIcon>
+    <!-- NOT "WinMotion": the taskbar lookup matches a button against the executable's
+         FileDescription, and two binaries sharing that name would let one steal the
+         other's icon. -->
+    <Product>WinMotion 体验窗口</Product>
+    <Description>WinMotion 体验窗口</Description>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- WinForms asks for the DPI mode to live in code only. That advice assumes the
+         process gets to choose: Windows locks awareness at creation, so a parent that
+         is DPI-unaware pins us to 96 DPI and every coordinate is virtualised. The
+         manifest is the only form that survives being launched by a script. -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+</Project>

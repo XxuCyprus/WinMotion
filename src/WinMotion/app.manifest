@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="1.0.0.0" name="WinMotion.app" />
+
+  <!--
+    PerMonitorV2 is declared HERE, in the manifest, not only via
+    <ApplicationHighDpiMode> at runtime.
+
+    Application.SetHighDpiMode() is a runtime call, and Windows locks a process's DPI
+    awareness at creation: when WinMotion is launched by a DPI-unaware parent (a script,
+    a scheduler, a build tool), the call fails and the whole app runs in the virtualised
+    96-DPI space. Window rects, the overlay and the settings canvas then all use the wrong
+    coordinate system — a window-animation tool that changes behaviour depending on who
+    launched it is not acceptable. The manifest makes the mode deterministic.
+  -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10/11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+</assembly>

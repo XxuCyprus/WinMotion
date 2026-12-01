@@ -1,0 +1,167 @@
+namespace WinMotion;
+
+/// <summary>
+/// The watchdog's watchdog. The watcher thread owns the full-screen overlay and
+/// (indirectly, via its message pump) the health of the whole animation system; if it
+/// ever wedges — a cross-process call we failed to keep off it, a DWM stall — the user
+/// sees a black full-screen ghost and a busy cursor until it un-wedges.
+///
+/// The guardian is a thread that shares NOTHING with the watcher: no locks, no
+/// handles it must pump. It watches a heartbeat timestamp (Interlocked only) and when
+/// the heartbeat stalls it performs the three damage-limitation moves that turn a
+/// full-screen hang back into "animations are off for a moment":
+///
+///   1. remove the low-level mouse hook (frees the system's mouse input instantly),
+///   2. ShowWindowAsync(SW_HIDE) the overlay (async = safe against a hung owner; the
+///      full-screen ghost disappears),
+///   3. write a minidump + its own log so the wedge can actually be diagnosed.
+///
+/// When the heartbeat resumes it re-arms the mouse hook and logs the episode length.
+/// </summary>
+internal static class Guardian
+{
+    /// <summary>Watchdog ticks once a second; a normal watcher gap never exceeds a
+    /// couple of seconds (a slow DWM call at worst). Beyond 8s it is a wedge.</summary>
+    private const long StallThresholdMs = 8000;
+    private const int PollMs = 2000;
+
+    private static long _heartbeat = NowMs();
+    private static IntPtr _overlay;
+    private static ClickTracker? _clicks;
+    private static long _stallStart;
+    private static bool _dumpTaken;
+
+    /// <summary>
+    /// Environment.TickCount64 counts sleep time, so every resume from sleep looked
+    /// like a stall (hook unhooked + pointless minidump once per sleep). The unbiased
+    /// interrupt time excludes sleep, which is exactly the domain a heartbeat lives in.
+    /// </summary>
+    private static long NowMs()
+    {
+        _ = NativeMethods.QueryUnbiasedInterruptTime(out var t);
+        return (long)(t / 10_000);
+    }
+
+    public static void Touch() => Interlocked.Exchange(ref _heartbeat, NowMs());
+
+    public static void Register(IntPtr overlay, ClickTracker clicks)
+    {
+        _overlay = overlay;
+        _clicks = clicks;
+    }
+
+    static Guardian()
+    {
+        var t = new Thread(Loop)
+        {
+            IsBackground = true,
+            Name = "WinMotion-Guardian",
+        };
+        t.Start();
+    }
+
+    private static void Loop()
+    {
+        while (true)
+        {
+            Thread.Sleep(PollMs);
+            try
+            {
+                var last = Interlocked.Read(ref _heartbeat);
+                var gap = NowMs() - last;
+
+                if (gap > StallThresholdMs)
+                {
+                    if (_stallStart == 0)
+                    {
+                        _stallStart = NowMs();
+                        _dumpTaken = false;
+                        Note($"WATCHER STALL detected (no heartbeat for {gap}ms) — unhooking mouse, hiding overlay");
+                        try { _clicks?.EmergencyUnhook(); } catch { /* never propagate */ }
+                        if (_overlay != IntPtr.Zero)
+                        {
+                            try { _ = NativeMethods.ShowWindowAsync(_overlay, 0 /* SW_HIDE */); }
+                            catch { /* never propagate */ }
+                        }
+                        if (!_dumpTaken) TakeDumpOnDedicatedThread();
+                    }
+                }
+                else if (_stallStart != 0 && gap < PollMs)
+                {
+                    var lasted = NowMs() - _stallStart;
+                    _stallStart = 0;
+                    Note($"watcher recovered after {lasted}ms — re-arming mouse hook");
+                    try { _clicks?.RestartHook(); } catch { /* never propagate */ }
+                }
+            }
+            catch
+            {
+                // the guardian outlives everything; its own bugs must not kill it
+            }
+        }
+    }
+
+    private static void TakeDumpOnDedicatedThread()
+    {
+        _dumpTaken = true;
+        // MiniDumpWriteDump suspends threads and can itself stall on a lock the wedged
+        // thread holds — running it inline would take the guardian (the last line of
+        // defense, incl. the recovery re-hook) down with it. Fire-and-forget.
+        try
+        {
+            var t = new Thread(TakeDump) { IsBackground = true, Name = "WinMotion-GuardianDump" };
+            t.Start();
+        }
+        catch { /* out of threads: the stall note already made it to guardian.log */ }
+    }
+
+    private static void TakeDump()
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinMotion");
+            Directory.CreateDirectory(dir);
+
+            // keep at most two older dumps: the wedge is rare, but each one is the
+            // only evidence that explains it
+            var old = new DirectoryInfo(dir)
+                .EnumerateFiles("watcher-hang-*.dmp")
+                .OrderByDescending(f => f.Name)
+                .Skip(2)
+                .ToList();
+            foreach (var f in old) { try { f.Delete(); } catch { } }
+
+            var path = Path.Combine(dir, $"watcher-hang-{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
+            using var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            _ = NativeMethods.MiniDumpWriteDump(
+                NativeMethods.GetCurrentProcess(),
+                (uint)Environment.ProcessId,
+                fs.SafeFileHandle.DangerousGetHandle(),
+                0 /* MiniDumpNormal */,
+                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            Note($"minidump written: {Path.GetFileName(path)}");
+        }
+        catch (Exception ex)
+        {
+            Note($"minidump failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Independent channel on purpose: the main Log's writer thread or its disk gate
+    /// may be part of (or a casualty of) the very wedge we are reporting.
+    /// </summary>
+    private static void Note(string msg)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinMotion");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "guardian.log"),
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {msg}{Environment.NewLine}");
+        }
+        catch { /* nothing left to try */ }
+    }
+}
