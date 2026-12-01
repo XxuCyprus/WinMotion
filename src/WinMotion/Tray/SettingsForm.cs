@@ -319,15 +319,57 @@ internal sealed class SettingsForm : Form
     // ================================================================ layout
     private List<Point> ChipOffsets(int bodyW)
     {
-        var list = new List<Point>();
-        var x = 0;
-        var row = 0;
-        foreach (var o in AppSettings.CurveOptions)
+        var n = AppSettings.CurveOptions.Length;
+        var gap = Si(10);
+        var widths = new int[n];
+        for (var i = 0; i < n; i++) widths[i] = ChipW(AppSettings.CurveOptions[i].Label);
+
+        // One row if it fits.
+        var total = gap * (n - 1);
+        for (var i = 0; i < n; i++) total += widths[i];
+        if (total <= bodyW)
         {
-            var cw = ChipW(o.Label);
-            if (x > 0 && x + cw > bodyW) { row++; x = 0; }
-            list.Add(new Point(x, row));
-            x += cw + Si(10);
+            var one = new List<Point>(n);
+            var x1 = 0;
+            for (var i = 0; i < n; i++) { one.Add(new Point(x1, 0)); x1 += widths[i] + gap; }
+            return one;
+        }
+
+        // Otherwise split into two BALANCED rows. Greedy fill leaves the last row with a
+        // single stray chip (6 + 1 at 1920 logical width), which reads as a layout bug.
+        var split = -1;
+        var best = int.MaxValue;
+        for (var k = 1; k < n; k++)
+        {
+            var w1 = gap * (k - 1);
+            for (var i = 0; i < k; i++) w1 += widths[i];
+            var w2 = gap * (n - k - 1);
+            for (var i = k; i < n; i++) w2 += widths[i];
+            if (w1 > bodyW || w2 > bodyW) continue;
+            var diff = Math.Abs(w1 - w2);
+            if (diff < best) { best = diff; split = k; }
+        }
+
+        var list = new List<Point>(n);
+        if (split < 0)
+        {
+            // Too narrow even for balanced rows: fall back to greedy.
+            var gx = 0; var row = 0;
+            for (var i = 0; i < n; i++)
+            {
+                if (gx > 0 && gx + widths[i] > bodyW) { row++; gx = 0; }
+                list.Add(new Point(gx, row));
+                gx += widths[i] + gap;
+            }
+            return list;
+        }
+
+        var cx = 0;
+        for (var i = 0; i < n; i++)
+        {
+            if (i == split) cx = 0;
+            list.Add(new Point(cx, i < split ? 0 : 1));
+            cx += widths[i] + gap;
         }
         return list;
     }
@@ -822,7 +864,11 @@ internal sealed class SettingsForm : Form
         // The curve never changes while the preview plays — rebuilding 141 points, a
         // path and a gradient brush every frame was pure churn (and GC pressure, which
         // is what a "dropped frame" actually is most of the time).
-        var gkey = $"{r.Width}x{r.Height}|{_settings.OpenCurveKind}|{_overshoot}";
+        // The cache key must include the position, not just the size: the preview card
+        // keeps a fixed width, so maximising the window moves it without changing its
+        // dimensions — a size-only key reused the old path and drew the curve where the
+        // card used to be.
+        var gkey = $"{r.X},{r.Y},{r.Width}x{r.Height}|{_settings.OpenCurveKind}|{_overshoot}";
         if (_graphPts == null || _graphKey != gkey)
         {
             _graphKey = gkey;
