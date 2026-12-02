@@ -1609,31 +1609,31 @@ internal sealed class MotionOrchestrator : IDisposable
         //
         // The intent is the same in both shapes — the window is arriving and the user
         // clicked it again, so put it back down — and we are the only party that knows it.
-        if (!rec.Animating && rec.Landing && NativeMethods.IsIconic(btn.Hwnd))
-        {
-            // Not revealed yet. Every gesture we could run from here is either a no-op
-            // (minimize on an iconic window) or a reversal of a hand-over that is already
-            // in progress, so the honest answer is to let the shell own this press. It is
-            // also the one moment where the shell has a current view of the state.
-            //
-            // Measured cost of this branch on an Electron target (100 presses at 500ms):
-            // 15 presses did nothing (the taskbar button still called the window
-            // MINIMIZED, so "restore" was a no-op) and 18 minimised mid-reveal, i.e. the
-            // window appeared for ~24ms. Coalescing instead (swallow, do nothing) removed
-            // the flash but broke the user's own invariant — an even number of presses
-            // must return the window to where it started — and failed the 450ms scan.
-            // The root cause is RATE, not this branch: see the note on StartRestoreAnimation.
-            Log.Debug($"press 0x{btn.Hwnd:X}: landing hand-over, not revealed yet — native");
-            return false;
-        }
-
-        if (!rec.Animating && rec.Landing && !NativeMethods.IsIconic(btn.Hwnd))
+        // Landing hand-over: Animating is already false, but the window is NOT settled.
+        //
+        // "Not revealed yet" used to be handed to the shell, on the theory that the shell
+        // holds the current state at that one moment. It does not: we swallowed the click
+        // that restored this window, so the taskbar button still calls it MINIMIZED. Over
+        // 100 measured clicks at a 500ms cadence, 33 presses landed here — 18 made the
+        // shell restore it again (a no-op) and 15 made it minimize, i.e. the window
+        // appeared for 24ms and vanished. Either way the click had no effect of its own,
+        // which is exactly how "even presses return to the start" broke.
+        //
+        // The intent is the same in both shapes — the window is arriving and the user
+        // clicked it again, so put it back down — and we are the only party that knows it.
+        // Owning the press routes it through FinishStaleSwallow, which sets
+        // rec.Minimized: that flag is what LandRestoreVisual/RevealWhenStable consult to
+        // drop the copy and stop the reveal, so the landing really is cancelled rather
+        // than raced. HonourSwallowedMinimize then no-ops when the window is still
+        // iconic, which is the correct outcome for this click.
+        if (!rec.Animating && rec.Landing)
         {
             _pendingHwnd = btn.Hwnd;
             _lastOwnedGestureHwnd = btn.Hwnd;
             _pendingButton = btn.Rect;
             _pendingGesture = PendingGesture.Collapse;
-            Log.Debug($"press 0x{btn.Hwnd:X}: landing hand-over — owning the click as a collapse");
+            Log.Debug($"press 0x{btn.Hwnd:X}: landing hand-over "
+                      + $"(iconic={NativeMethods.IsIconic(btn.Hwnd)}) — owning the click as a collapse");
             return true;
         }
 
@@ -1875,6 +1875,24 @@ internal sealed class MotionOrchestrator : IDisposable
         host.BeginOnHost(() =>
         {
             if (_shuttingDown || rec.Gen != genAtPress || !NativeMethods.IsWindow(hwnd)) return;
+            // A NEWER flight may have taken the window between the release and this queue
+            // hop. Running a native ShowWindow now would fight it — the flight moves a
+            // copy while this call snaps the real window, which is the "动画飞走了、窗口
+            // 还留在原地" report, and it clears the transition suppression the flight still
+            // owes. Re-apply the click's INTENT against the live flight instead, exactly
+            // as a mid-flight click does; a flight already going that way has the intent
+            // satisfied, so there is nothing to add.
+            if (rec.Animating)
+            {
+                if (restore)
+                {
+                    if (rec.FlightKind == FlightMinimize) { BeginRestoreInterrupt(hwnd, rec); return; }
+                }
+                else if (rec.FlightKind == FlightRestore) { BeginRestoreInterrupt(hwnd, rec); return; }
+                Log.Debug($"release 0x{hwnd:X}: {what} stale — a live {rec.FlightKind} flight "
+                          + "already answers this click");
+                return;
+            }
             // Whatever runs next is NATIVE: no copy, no flight, so the window must be free
             // to play its own transition. Keeping a suppression we no longer need is what
             // the watchdog reports as `transitions lifted by watchdog`, and a suppressed
@@ -2928,7 +2946,12 @@ internal sealed class MotionOrchestrator : IDisposable
             // one-frame jump, in the direction nobody had fixed.
             StartOpacity = double.IsNaN(adoptedOpacity)
                 ? 1.0
-                : Math.Clamp(adoptedOpacity, 0.35, 1.0),
+                // NO FLOOR. A collapse fades out from 72% of the flight, so a reversal
+                // late in it adopts a copy that is nearly invisible (p=0.95 → ~0.18). The
+                // old 0.35 floor lifted it back to 0.35 in a single frame — a brightness
+                // step right next to the taskbar icon, read as "闪一下". Continuing from
+                // the opacity the copy actually has is the only continuous choice.
+                : Math.Clamp(adoptedOpacity, 0.0, 1.0),
             EndOpacity = 0.0,
             FadeInFraction = 0,
             FadeOutStartFraction = 0.72,
@@ -3222,7 +3245,9 @@ internal sealed class MotionOrchestrator : IDisposable
             Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
             StartOpacity = double.IsNaN(adoptedOpacity)
                 ? Math.Clamp(s.StartOpacity, 0.3, 1.0)
-                : Math.Clamp(adoptedOpacity, 0.35, 1.0),
+                // same rule as the minimize side: continue from the real opacity, never
+                // snap it up to a floor (that is a one-frame brightness step)
+                : Math.Clamp(adoptedOpacity, 0.0, 1.0),
             EndOpacity = 1.0,
             // An ADOPTED copy is already visible on screen. Fading it in re-primes the
             // thumbnail at opacity 0, so the copy vanishes for the first 8% of the flight
@@ -4926,7 +4951,15 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         var gap = rec.GestureGapMs;
         var budget = gap > 0 && gap <= BurstGapMs ? gap - HandOverOverheadMs : SingleClickBudgetMs;
-        return Math.Clamp(Math.Min(planned, budget), MinBurstDurationMs, planned);
+        // NEVER build an inverted range. The settings slider allows a restore flight
+        // shorter than MinBurstDurationMs, and Math.Clamp throws
+        // ArgumentException("min > max") — not returns. This runs inside BeginOnHost,
+        // i.e. on the UI thread, so the global handler at Program.cs reacts by calling
+        // WindowDimmer.RestoreAllAsync: the click that asked for a restore evaporates AND
+        // every unrelated open animation loses its dim in the same frame ("闪一下").
+        // Flooring at the smaller of the two keeps the burst cap intact while making the
+        // degenerate case a shorter flight instead of an exception.
+        return Math.Clamp(Math.Min(planned, budget), Math.Min(MinBurstDurationMs, planned), planned);
     }
 
     private WindowRecord GetOrAddRecord(IntPtr hwnd)

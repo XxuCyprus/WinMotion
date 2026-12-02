@@ -186,8 +186,8 @@ internal sealed class SettingsForm : Form
             },
             new()
             {
-                Label = "最小化 / 还原时长", Hint = "只在 WinMotion 模式下生效；官方模式下由系统决定。",
-                Min = 80, Max = 900,
+                Label = "最小化 / 还原时长", Hint = "只在 WinMotion 模式下生效；官方模式下由系统决定。最短 0.15 秒——更短的行程会被交接开销吞掉。",
+                Min = 150, Max = 900,
                 Get = () => _durMin,
                 Set = v =>
                 {

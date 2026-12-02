@@ -231,6 +231,17 @@ internal static class TaskbarLocator
                     Log.Debug($"taskbar pair '{name}': ambiguous ({best:F2} vs {second:F2}) — no window, click stays native");
                 hwnd = IntPtr.Zero;
             }
+            // A button labelled "N 个运行窗口" stands for a GROUP, not for one window.
+            // Naming one of its windows is how the press gets swallowed and that specific
+            // window restored while the user expected the shell's thumbnail picker —
+            // reported as "点开的应用不对". The rect is still published below (NameRects),
+            // so minimizing still has a destination; only the IDENTITY is withheld.
+            var groupCount = ButtonWindowCount(name);
+            if (hwnd != IntPtr.Zero && groupCount > 1)
+            {
+                Log.Debug($"taskbar pair '{name}': {groupCount} windows — group button, click stays native");
+                hwnd = IntPtr.Zero;
+            }
             scored.Add((i, hwnd, best));
         }
 
@@ -695,6 +706,25 @@ internal static class TaskbarLocator
 
         if (best < 0.6) match = null;
         return match != null;
+    }
+
+    /// <summary>
+    /// The window count a taskbar button advertises, or 0 when it advertises none.
+    /// "微信 - 2 个运行窗口" / "Chrome - 3 running windows". Parsed without a regex:
+    /// this runs for every button on every snapshot.
+    /// </summary>
+    private static int ButtonWindowCount(string name)
+    {
+        var at = name.IndexOf("个运行窗口", StringComparison.Ordinal);
+        if (at < 0) at = name.IndexOf("个窗口", StringComparison.Ordinal);
+        if (at < 0) at = name.IndexOf("running window", StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return 0;
+        var i = at - 1;
+        while (i >= 0 && char.IsWhiteSpace(name[i])) i--;
+        var end = i;
+        while (i >= 0 && char.IsDigit(name[i])) i--;
+        if (end == i) return 0;
+        return int.TryParse(name.AsSpan(i + 1, end - i), out var n) ? n : 0;
     }
 
     /// <summary>Win11 taskbar names look like "微信 - 1 个运行窗口" or

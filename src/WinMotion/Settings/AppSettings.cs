@@ -111,7 +111,7 @@ internal sealed class AppSettings
             if (File.Exists(ConfigPath))
             {
                 var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(ConfigPath));
-                if (s != null) { Migrate(s); return s; }
+                if (s != null) { Migrate(s); Sanitize(s); return s; }
             }
         }
         catch (Exception ex)
@@ -119,6 +119,25 @@ internal sealed class AppSettings
             Log.Error($"settings load failed: {ex.Message}");
         }
         return new AppSettings();
+    }
+
+    /// <summary>
+    /// Clamp values that the UI cannot express but a hand-edited (or older) config can.
+    ///
+    /// Durations are the one that bites: the flight scheduler floors a burst at 150ms and
+    /// a restore shorter than that used to make Math.Clamp throw on the UI thread, which
+    /// the global handler answers by dropping every dim in the session. The slider itself
+    /// offers 80ms, so this is not a theoretical input.
+    /// </summary>
+    private static void Sanitize(AppSettings s)
+    {
+        const int MinFlightMs = 150;
+        s.OpenDurationMs = Math.Clamp(s.OpenDurationMs, 80, 2000);
+        s.MinimizeDurationMs = Math.Clamp(s.MinimizeDurationMs, MinFlightMs, 2000);
+        s.RestoreDurationMs = Math.Clamp(s.RestoreDurationMs, MinFlightMs, 2000);
+        s.Overshoot = Math.Clamp(s.Overshoot, 0, 0.35);
+        s.StartOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0);
+        s.StartScale = Math.Clamp(s.StartScale, 0.1, 1.0);
     }
 
     /// <summary>
