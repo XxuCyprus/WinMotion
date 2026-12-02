@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <RootNamespace>WinMotion</RootNamespace>
     <AssemblyName>WinMotion</AssemblyName>
-    <Version>0.9.51</Version>
+    <Version>0.9.52</Version>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <Product>WinMotion</Product>
     <Description>macOS-style smooth window animations for Windows 11</Description>

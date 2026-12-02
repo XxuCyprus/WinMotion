@@ -134,7 +134,7 @@ WinMotion/
 ### 直接下载（推荐）
 
 前往 [Releases](https://github.com/XxuCyprus/WinMotion/releases/latest) 下载
-`WinMotion-0.9.51-win-x64.zip`（64.6 MB）。**包内自带 .NET 运行时，不需要安装 SDK 或任何依赖。**
+`WinMotion-0.9.52-win-x64.zip`（64.6 MB）。**包内自带 .NET 运行时，不需要安装 SDK 或任何依赖。**
 
 1. 解压到任意目录（避免需要管理员权限才能写入的路径）
 2. 双击 `WinMotion.exe`，程序驻留系统托盘
