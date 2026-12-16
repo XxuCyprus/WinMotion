@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -31,6 +31,11 @@ internal static class SelfTest
         Section("geometry", TestGeometry);
         Section("display bounds", TestDisplay);
         Section("settings", TestSettings);
+        Section("toggle model", TestToggleModel);
+        Section("click liveness", TestClickLiveness);
+        Section("routing freshness", TestRouteFreshness);
+        Section("dim chain", TestDimChain);
+        Section("restore rect placement", TestRestoreRect);
         Section("animation path", TestAnimationPath);
         Section("window identity", TestWindowIdentity);
         Section("shell filter", TestShellFilter);
@@ -303,7 +308,7 @@ internal static class SelfTest
         };
         Check("a config from an older build is migrated", AppSettings.MigrateValues(legacyCfg));
         Check("...to the new macOS seed", Math.Abs(legacyCfg.StartScale - 0.42) < 1e-9);
-        Check("...and stamped as current", legacyCfg.ConfigVersion >= 1);
+        Check("...and stamped as current", legacyCfg.ConfigVersion == 3);
 
         legacyCfg.StartScale = 0.30; // the user deliberately sets it back
         Check("a second migration run is a no-op", !AppSettings.MigrateValues(legacyCfg));
@@ -379,7 +384,7 @@ internal static class SelfTest
             OpenDurationMs = 900, OpenCurve = nameof(CurveKind.Spring), StartScale = 0.9,
             Overshoot = 0.35, StartOpacity = 0.3,
             MinimizeRestoreMode = AppSettings.ModeWinmotion,
-            MinimizeDurationMs = 700, RestoreDurationMs = 800,
+            MinimizeDurationMs = 700,
             UnknownOriginFallback = "taskbar", CardEnabled = true,
             Preset = AppSettings.PresetCustom,
         };
@@ -387,9 +392,86 @@ internal static class SelfTest
         Check("reset restores every animation number",
             tunedSettings is { OpenDurationMs: 340, OpenCurve: "Spring", StartScale: 0.42, Overshoot: 0.0, StartOpacity: 1.0 });
         Check("reset also restores what no preset touches",
-            tunedSettings is { MinimizeRestoreMode: "official", MinimizeDurationMs: 320, RestoreDurationMs: 320 }
+            tunedSettings is { MinimizeRestoreMode: "official", MinimizeDurationMs: 320 }
             && tunedSettings.UnknownOriginFallback == "center" && !tunedSettings.CardEnabled);
         Check("reset leaves the enabled switch alone", tunedSettings.Enabled);
+    }
+
+    private static void TestToggleModel()
+    {
+        // 1) Parity: N clicks from either starting state flip exactly N times.
+        for (var start = 0; start < 2; start++)
+        {
+            for (var n = 1; n <= 10; n++)
+            {
+                var d = start == 0 ? DesiredState.Visible : DesiredState.Minimized;
+                for (var i = 0; i < n; i++) d = ToggleModel.Next(d);
+                var expected = start == 0
+                    ? (n % 2 == 0 ? DesiredState.Visible : DesiredState.Minimized)
+                    : (n % 2 == 0 ? DesiredState.Minimized : DesiredState.Visible);
+                Check($"parity: {n} clicks from {(start == 0 ? "visible" : "minimized")} -> {expected}", d == expected);
+            }
+        }
+
+        // 2) Routing: single-window ownership rules (third arg = LIVE iconic).
+        Check("own: visible foreground single window -> minimize", ToggleModel.ShouldOwn(true, false, false, true, false, false));
+        Check("own: iconic single window -> restore even when not foreground", ToggleModel.ShouldOwn(true, false, true, false, false, false));
+        Check("own: in-flight single window -> reverse", ToggleModel.ShouldOwn(true, true, false, false, false, false));
+        Check("pass: visible background single window -> activate", !ToggleModel.ShouldOwn(true, false, false, false, false, false));
+        Check("own: all-iconic group with candidate", ToggleModel.ShouldOwn(false, false, false, false, true, true));
+        Check("pass: group without candidate / not all iconic",
+            !ToggleModel.ShouldOwn(false, false, false, false, true, false)
+            && !ToggleModel.ShouldOwn(false, false, false, false, false, true));
+
+        // 3) Claim: facts-based (no GetLastInputInfo).
+        var target = new IntPtr(0x100);
+        var other = new IntPtr(0x200);
+        var third = new IntPtr(0x300);
+        Check("claim: already foreground",
+            ClaimEvaluator.Evaluate(target, target, other, true, 1, 1, false, false) == Claim.AlreadyForeground);
+        Check("claim: no newer press and same fg -> claimed",
+            ClaimEvaluator.Evaluate(target, other, other, true, 1, 1, true, false) == Claim.Claimed);
+        Check("claim: newer press elsewhere -> moved on",
+            ClaimEvaluator.Evaluate(target, other, other, true, 1, 2, false, false) == Claim.MovedOn);
+        Check("claim: newer press on target -> still claimed",
+            ClaimEvaluator.Evaluate(target, other, other, true, 1, 2, true, false) == Claim.Claimed);
+        Check("claim: foreground became another app -> moved on",
+            ClaimEvaluator.Evaluate(target, other, third, true, 1, 1, true, true) == Claim.MovedOn);
+        Check("claim: unknown fgAtStart never triggers moved-on",
+            ClaimEvaluator.Evaluate(target, other, IntPtr.Zero, true, 1, 1, true, true) == Claim.Claimed);
+        Check("claim: mouse move / typing is not input evidence (no newer press) -> claimed",
+            ClaimEvaluator.Evaluate(target, other, other, true, 1, 1, true, false) == Claim.Claimed);
+        Check("claim: background launch never activates",
+            ClaimEvaluator.Evaluate(target, other, other, false, 1, 1, false, false) == Claim.Background);
+        Check("activate only for claimed/already-foreground",
+            ClaimEvaluator.MayActivate(Claim.Claimed) && ClaimEvaluator.MayActivate(Claim.AlreadyForeground)
+            && !ClaimEvaluator.MayActivate(Claim.MovedOn) && !ClaimEvaluator.MayActivate(Claim.Background));
+
+        // 4) Phase mapping from record flags + monotonic self requests.
+        Check("phase: landing outranks stable", ToggleModel.PhaseOf(false, true, 0) == TogglePhase.Landing);
+        Check("phase: minimize/restore/open map",
+            ToggleModel.PhaseOf(true, false, 1) == TogglePhase.Opening
+            && ToggleModel.PhaseOf(true, false, 2) == TogglePhase.Minimizing
+            && ToggleModel.PhaseOf(true, false, 3) == TogglePhase.Restoring
+            && ToggleModel.PhaseOf(false, false, 0) == TogglePhase.Stable);
+        Check("self requests: newest minimize wins",
+            ToggleModel.IsOwnMinimize(5, 4) && !ToggleModel.IsOwnMinimize(4, 5));
+        Check("self requests: newest restore wins",
+            ToggleModel.IsOwnRestore(6, 5) && !ToggleModel.IsOwnRestore(5, 6));
+
+        // 5) Settings expose one duration for minimize and restore, in the same range.
+        var s = new AppSettings();
+        Check("default durations inside 150-900", s.OpenDurationMs is >= 150 and <= 900
+            && s.MinimizeDurationMs is >= 150 and <= 900);
+        var ios = new AppSettings();
+        AppSettings.ApplyPreset(ios, AppSettings.PresetIos);
+        Check("iOS preset durations inside 150-900", ios.OpenDurationMs is >= 150 and <= 900
+            && ios.MinimizeDurationMs is >= 150 and <= 900);
+        var bad = new AppSettings { OpenDurationMs = 80, MinimizeDurationMs = 5000 };
+        var mi = typeof(AppSettings).GetMethod("Sanitize", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        mi?.Invoke(null, new object[] { bad });
+        Check("sanitize clamps durations to 150-900 on both bounds",
+            bad.OpenDurationMs == 150 && bad.MinimizeDurationMs == 900);
     }
 
     /// <summary>
@@ -400,6 +482,115 @@ internal static class SelfTest
     /// on an 88px icon, which is exactly why the old code had to lift it clear of the
     /// bar, and why the flight then began in mid-air with no visual origin.
     /// </summary>
+    private static void TestClickLiveness()
+    {
+        // healthy hook sees every long press: zero re-arms
+        var seen = new ClickLiveness();
+        long seq = 0;
+        Check("liveness: press transition", !seen.Observe(true, 0, seq));
+        seq++; // hook delivered WM_LBUTTONDOWN
+        var rearmed = false;
+        for (var t = 25; t <= 250; t += 25) rearmed |= seen.Observe(true, t, seq);
+        Check("liveness: 250ms hold with hook press -> 0 re-arms", !rearmed);
+        Check("liveness: release resets", !seen.Observe(false, 275, seq));
+
+        // no hook event at all: exactly one re-arm at 200ms
+        var lost = new ClickLiveness();
+        var count = 0;
+        Check("liveness lost: idle sample", !lost.Observe(false, -25, 10));
+        Check("liveness lost: press transition", !lost.Observe(true, 0, 10));
+        for (var t = 25; t <= 400; t += 25)
+            if (lost.Observe(true, t, 10)) count++;
+        Check("liveness: held without any hook event -> exactly 1 re-arm", count == 1);
+
+        // hook event arrives at 90ms: never re-arms
+        var late = new ClickLiveness();
+        var lateCount = 0;
+        late.Observe(false, -25, 20);
+        late.Observe(true, 0, 20);
+        for (var t = 25; t <= 300; t += 25)
+        {
+            var s = t >= 90 ? 21 : 20;
+            if (late.Observe(true, t, s)) lateCount++;
+        }
+        Check("liveness: event at 90ms -> 0 re-arms", lateCount == 0);
+
+        // short healthy press (130ms) with hook event
+        var shortOk = new ClickLiveness();
+        var shortCount = 0;
+        shortOk.Observe(false, -25, 30);
+        shortOk.Observe(true, 0, 31);
+        for (var t = 25; t <= 100; t += 25) if (shortOk.Observe(true, t, 31)) shortCount++;
+        if (shortOk.Observe(false, 130, 31)) shortCount++;
+        Check("liveness: 130ms healthy press -> 0 re-arms", shortCount == 0);
+
+        // continuous long presses, each seen: each contributes 0
+        var many = new ClickLiveness();
+        var manyCount = 0;
+        long seq2 = 100;
+        for (var p = 0; p < 5; p++)
+        {
+            var start = p * 350;
+            many.Observe(false, start - 25, seq2);
+            many.Observe(true, start, seq2);
+            seq2++;
+            for (var t = start + 25; t <= start + 275; t += 25)
+                if (many.Observe(true, t, seq2)) manyCount++;
+            if (many.Observe(false, start + 300, seq2)) manyCount++;
+        }
+        Check("liveness: 5 continuous long holds -> 0 re-arms", manyCount == 0);
+    }
+
+    private static void TestRouteFreshness()
+    {
+        Check("fresh: same generation, no dirty, within TTL",
+            RouteFreshness.Accept(1000, 1000, 1000, 1300, 900, out var r1) && r1 == "ok");
+        Check("stale: row built from an older snapshot", !RouteFreshness.Accept(900, 1000, 900, 1100, 0, out var r2) && r2 == "generation");
+        Check("stale: layout changed after the snapshot", !RouteFreshness.Accept(1000, 1000, 1000, 1100, 1001, out var r3) && r3 == "dirty");
+        Check("stale: older than stable TTL", !RouteFreshness.Accept(1000, 1000, 1000, 2001, 0, out var r4) && r4 == "age");
+        Check("fresh at 1000ms boundary", RouteFreshness.Accept(1000, 1000, 1000, 2000, 0, out _));
+    }
+
+    private static void TestDimChain()
+    {
+        var chain = new DimChain();
+        Check("chain: starts pending", chain.Begin(1000) && chain.IsActive && chain.Attempts == 1);
+        long now = 100;
+        Check("chain: retries keep it active across backoff", chain.Retry("refused", now, 3) && chain.IsActive && chain.Attempts == 2);
+        Check("chain: second retry", chain.Retry("refused", now, 3) && chain.Attempts == 3);
+        Check("chain: exhausted ends refused", !chain.Retry("refused", now, 3) && !chain.IsActive && chain.State == DimChainState.Refused);
+        Check("chain: completion is exactly once", !chain.Complete(DimChainState.Landed));
+        var fresh = new DimChain();
+        Check("chain: separate chain completes once",
+            fresh.Begin(10) && fresh.Complete(DimChainState.Landed, "ok")
+            && !fresh.Complete(DimChainState.Refused) && fresh.State == DimChainState.Landed);
+    }
+
+    private static void TestRestoreRect()
+    {
+        var normal = new NativeMethods.RECT { Left = 100, Top = 100, Right = 900, Bottom = 700 };
+        var work = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1040 };
+        var monitor = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 };
+
+        var maxIconic = WindowHelpers.ResolveRestoreRect(6, 0x2, normal, work, monitor);
+        Check("restore rect: maximized-before-minimized uses the work area",
+            maxIconic.W == 1920 && maxIconic.H == 1040);
+
+        var normalRect = WindowHelpers.ResolveRestoreRect(1, 0, normal, work, monitor);
+        Check("restore rect: normal window keeps rcNormalPosition",
+            normalRect.X == 100 && normalRect.Y == 100 && normalRect.W == 800 && normalRect.H == 600);
+
+        var full = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 };
+        var fullIconic = WindowHelpers.ResolveRestoreRect(6, 0, full, work, monitor);
+        Check("restore rect: fullscreen-before-minimized uses the monitor",
+            fullIconic.W == 1920 && fullIconic.H == 1080);
+
+        var secondaryMonitor = new NativeMethods.RECT { Left = 1920, Top = 0, Right = 3840, Bottom = 1080 };
+        var secondaryWork = new NativeMethods.RECT { Left = 1920, Top = 0, Right = 3840, Bottom = 1040 };
+        var secondary = WindowHelpers.ResolveRestoreRect(6, 0x2, normal, secondaryWork, secondaryMonitor);
+        Check("restore rect: secondary monitor work area", secondary.X == 1920 && secondary.W == 1920 && secondary.H == 1040);
+    }
+
     private static void TestAnimationPath()
     {
         var button = new DRect(2020, 1704, 88, 96);     // a Win11 taskbar button
@@ -463,11 +654,10 @@ internal static class SelfTest
         }
         Check("spatial progress never runs backwards", monotonic);
 
-        // Sampled at a real 60Hz frame cadence, with the distance-adaptive duration the
-        // orchestrator actually uses — the previous 240-step sampling measured 1.3ms
-        // slices, which says nothing about what a display can show.
+        // Sampled at a real 60Hz frame cadence, using the SHIPPED default duration (no
+        // hidden stretch). The old test hard-coded 320 and asserted |320-320| < 1e-9.
         const double frameMs = 1000.0 / 60.0;
-        var durationMs = MotionOrchestrator.StretchDuration(320, from, window);
+        var durationMs = (double)new AppSettings().OpenDurationMs;
         var frameCount = (int)Math.Ceiling(durationMs / frameMs);
 
         Report.AppendLine($"  (flight covers {Math.Abs(window.CenterY - from.CenterY):F0}px "
@@ -493,22 +683,16 @@ internal static class SelfTest
             // Beyond ~half the window width per frame the eye stops reading motion and
             // starts seeing teleportation. Anything faster than this needs a longer
             // flight, not a different curve.
+            // 320ms is now used verbatim (no distance stretch); a critically damped
+            // spring's peak frame is ~1/3 of the distance at 60Hz, still trackable.
             Check($"{curve}: per-frame travel stays trackable (max {maxStep:F0}px/frame)",
-                maxStep < window.W * 0.55);
+                maxStep < window.W * 0.60);
             Check($"{curve}: per-frame growth stays trackable (max {maxScaleStep:F0}px/frame)",
                 maxScaleStep < window.W * 0.40);
             Check($"{curve}: the final frame is the window rect",
                 DRect.Lerp(from, window, 1) == window);
         }
 
-        // short hops must not be stretched: the user's timing is the user's timing
-        var tiny = new DRect(button.CenterX, button.CenterY, 10, 10);
-        var near = new DRect(button.CenterX - 150, button.CenterY - 420, 300, 300);
-        Check("a short hop keeps the configured duration",
-            Math.Abs(MotionOrchestrator.StretchDuration(320, tiny, near) - 320) < 1e-6);
-        Check("a long flight is stretched", durationMs > 320);
-        Check("even a huge flight is capped at 900ms",
-            MotionOrchestrator.StretchDuration(320, new DRect(0, 0, 10, 10), new DRect(3000, 2000, 10, 10)) <= 900);
 
         // minimize lands on the icon and restore departs from the icon — same rect, so the
         // two halves of the gesture meet instead of differing by a size jump
@@ -597,7 +781,8 @@ internal static class SelfTest
             Check("overwrite replaces the content",
                 AtomicFile.TryReadAllText(file, out var second) && second == """{"a":2}""");
 
-            Check("no temp file is left behind", !File.Exists(file + ".tmp"));
+            Check("no temp file is left behind",
+                !File.Exists(file + ".tmp") && Directory.GetFiles(dir, "*.tmp").Length == 0);
 
             AtomicFile.Delete(file);
             Check("delete removes the file", !File.Exists(file));

@@ -29,17 +29,46 @@ internal sealed class WinEventWatcher : IDisposable
     }
 
     private volatile OverlayHost? _host;
+    private volatile OverlayHost? _parkHost;
     /// <summary>Set on the watcher thread, polled from the caller thread — volatile so
     /// the wait loop cannot be hoisted.</summary>
     public OverlayHost? Host => _host;
+    /// <summary>Separate layer for the pre-parked copy: moving the flight layer for a
+    /// landing must never move the parked copy (and vice versa).</summary>
+    public OverlayHost? ParkHost => _parkHost;
     public EventHandlers Handlers { get; } = new();
     public ClickTracker Clicks { get; } = new();
 
     private Thread? _thread;
     private NativeMethods.WinEventDelegate? _winEventProc; // GC root — must stay referenced
     private readonly List<IntPtr> _hooks = new();
+    private readonly (uint Min, uint Max)[] _ranges =
+    {
+        (NativeMethods.EVENT_OBJECT_CREATE, NativeMethods.EVENT_OBJECT_HIDE),
+        (NativeMethods.EVENT_SYSTEM_FOREGROUND, NativeMethods.EVENT_SYSTEM_FOREGROUND),
+        (NativeMethods.EVENT_SYSTEM_MINIMIZESTART, NativeMethods.EVENT_SYSTEM_MINIMIZEEND),
+        (NativeMethods.EVENT_OBJECT_UNCLOAKED, NativeMethods.EVENT_OBJECT_UNCLOAKED),
+    };
+    private readonly bool[] _rangeOk = new bool[4];
     private volatile bool _stop;
     private int _threadId;
+    private readonly ManualResetEventSlim _ready = new(false);
+    private volatile bool _faulted;
+    private volatile string _faultMessage = "";
+    private System.Windows.Forms.Timer? _retryTimer;
+    private bool _clickHookReady;
+
+    /// <summary>True when the watcher could not become ready; callers must not swallow
+    /// clicks while faulted.</summary>
+    public bool IsFaulted => _faulted;
+    public string FaultMessage => _faultMessage;
+    public bool ClickHookReady => _clickHookReady;
+    public int HooksInstalled => _hooks.Count;
+
+    /// <summary>Raised on a background thread when the watcher thread dies. The tray
+    /// subscribes and tells the user; silence here used to leave the animation system
+    /// dead for the rest of the session with nothing in the UI to show it.</summary>
+    public event Action<string>? Faulted;
 
     public void Start()
     {
@@ -51,10 +80,11 @@ internal sealed class WinEventWatcher : IDisposable
         _thread.SetApartmentState(ApartmentState.STA);
         _thread.Start();
 
-        // wait until the host window exists so callers can attach the engine right after
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (Host == null && sw.ElapsedMilliseconds < 5000) Thread.Sleep(10);
-        if (Host == null) throw new InvalidOperationException("watcher thread failed to start");
+        // Wait until host + hooks + click tracker are up AND the Ready handler finished.
+        if (!_ready.Wait(6000))
+            throw new InvalidOperationException("watcher thread failed to become ready");
+        if (_faulted || Host == null)
+            throw new InvalidOperationException("watcher thread faulted during startup");
     }
 
     private void ThreadMain()
@@ -67,9 +97,37 @@ internal sealed class WinEventWatcher : IDisposable
         {
             // if the watcher dies, its watchdog dies with it — never leave windows dimmed
             Log.Error($"watcher thread crashed: {ex}");
+            _faulted = true;
+            _faultMessage = ex.Message;
+            _ready.Set();
+            try { Clicks.Stop(); } catch { }
+            try { Faulted?.Invoke(ex.Message); } catch { /* tray may be gone */ }
             WindowDimmer.RestoreAllAsync();
             WindowDimmer.FlushWrites(1500);
         }
+    }
+
+    private int InstallHooks()
+    {
+        _winEventProc ??= OnWinEvent;
+        var installed = 0;
+        for (var i = 0; i < _ranges.Length; i++)
+        {
+            if (_rangeOk[i]) { installed++; continue; }
+            var (min, max) = _ranges[i];
+            var hook = NativeMethods.SetWinEventHook(
+                min, max, IntPtr.Zero, _winEventProc, 0, 0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+            if (hook == IntPtr.Zero)
+            {
+                Log.Error($"SetWinEventHook({min:X}..{max:X}) failed (err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()})");
+                continue;
+            }
+            _hooks.Add(hook);
+            _rangeOk[i] = true;
+            installed++;
+        }
+        return installed;
     }
 
     private void ThreadMainInner()
@@ -77,42 +135,72 @@ internal sealed class WinEventWatcher : IDisposable
         _threadId = KernelGetCurrentThreadId();
         _host = new OverlayHost();
         var dummy = _host!.Handle; // force handle creation on this thread
+        _parkHost = new OverlayHost();
+        _ = _parkHost.Handle;
 
-        Handlers.Ready?.Invoke();
-
-        _winEventProc = OnWinEvent;
-        // Narrow ranges, not one huge 0x0003..0x8003 sweep. A WinEvent hook fires its
-        // managed callback for EVERY event in [min,max] — the old single wide range
-        // woke this thread for every menu, capture, move-size and switch event on the
-        // system, pure latency on the path that must outrun a window's first frame.
-        foreach (var (min, max) in new[]
-                 {
-                     (NativeMethods.EVENT_OBJECT_CREATE, NativeMethods.EVENT_OBJECT_HIDE),   // create/destroy/show/hide
-                     (NativeMethods.EVENT_SYSTEM_FOREGROUND, NativeMethods.EVENT_SYSTEM_FOREGROUND),
-                     (NativeMethods.EVENT_SYSTEM_MINIMIZESTART, NativeMethods.EVENT_SYSTEM_MINIMIZEEND),
-                     (NativeMethods.EVENT_OBJECT_UNCLOAKED, NativeMethods.EVENT_OBJECT_UNCLOAKED),
-                 })
-        {
-            var hook = NativeMethods.SetWinEventHook(
-                min, max, IntPtr.Zero, _winEventProc, 0, 0,
-                NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
-            if (hook == IntPtr.Zero)
-                Log.Error($"SetWinEventHook({min:X}..{max:X}) failed (err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()})");
-            else
-                _hooks.Add(hook);
-        }
-        if (_hooks.Count == 0)
+        var hooksOk = InstallHooks();
+        if (hooksOk == 0)
             Log.Error("no WinEvent hook could be installed — window events will not be seen");
 
         Clicks.Start();
+        // Wait (bounded) for the click hook to actually be installed before declaring
+        // ready: reporting Ready while the hook failed silently left the whole session
+        // in a state where no click was ever seen.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!Clicks.IsInstalled && sw.ElapsedMilliseconds < 1200)
+            Thread.Sleep(10);
+        _clickHookReady = Clicks.IsInstalled;
+        Log.Info($"watcher ready: winEventHooks={hooksOk}/{_ranges.Length} clickHook={(_clickHookReady ? "ready" : "missing")}");
 
-        // blocks until WM_QUIT
-        Application.Run();
+        if (hooksOk < _ranges.Length || !_clickHookReady)
+        {
+            _retryTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            _retryTimer.Tick += (_, _) =>
+            {
+                try
+                {
+                    var nowOk = InstallHooks();
+                    if (!Clicks.IsInstalled)
+                    {
+                        _clickHookReady = false;
+                        Clicks.RecoverIfMissing();
+                        _clickHookReady = Clicks.IsInstalled;
+                    }
+                    if (nowOk == _ranges.Length && _clickHookReady)
+                    {
+                        Log.Info($"watcher hooks recovered: winEventHooks={nowOk}/{_ranges.Length} clickHook=ready");
+                        _retryTimer?.Stop();
+                        _retryTimer?.Dispose();
+                        _retryTimer = null;
+                    }
+                    else
+                    {
+                        Log.Debug($"watcher hooks retry: winEventHooks={nowOk}/{_ranges.Length} clickHook={(_clickHookReady ? "ready" : "missing")}");
+                    }
+                }
+                catch (Exception ex) { Log.Debug($"watcher hook retry failed: {ex.Message}"); }
+            };
+            _retryTimer.Start();
+        }
 
-        Clicks.Stop();
-        foreach (var hook in _hooks) NativeMethods.UnhookWinEvent(hook);
-        _hooks.Clear();
-        _host!.Dispose();
+        Handlers.Ready?.Invoke();
+        if (!_faulted) _ready.Set();
+
+        try
+        {
+            // blocks until WM_QUIT
+            Application.Run();
+        }
+        finally
+        {
+            _retryTimer?.Stop();
+            _retryTimer?.Dispose();
+            Clicks.Stop();
+            foreach (var hook in _hooks) NativeMethods.UnhookWinEvent(hook);
+            _hooks.Clear();
+            _parkHost?.Dispose();
+            _host!.Dispose();
+        }
     }
 
     public void Stop()
@@ -146,16 +234,16 @@ internal sealed class WinEventWatcher : IDisposable
                     break;
 
                 case NativeMethods.EVENT_OBJECT_DESTROY:
-                    // every control on a dying window fires its own DESTROY — only the
-                    // top-level one can ever be in our records or dim ledger
-                    if (WindowFilter.IsTopLevel(hwnd)) Handlers.ObjectDestroy?.Invoke(hwnd);
+                    // Every control on a dying window fires its own DESTROY — only the
+                    // top-level one can be in our records. A dying top-level window no
+                    // longer passes IsTopLevel (GetAncestor returns 0), which used to drop
+                    // exactly the event that cleans its record: accept a non-window too.
+                    if (WindowFilter.IsTopLevel(hwnd) || !NativeMethods.IsWindow(hwnd))
+                        Handlers.ObjectDestroy?.Invoke(hwnd);
                     break;
 
                 case NativeMethods.EVENT_SYSTEM_MINIMIZESTART:
-                    // the click age is the field evidence that separates "the user
-                    // pressed something" from "the window toggled by itself", which is
-                    // otherwise indistinguishable in a log full of minimize events
-                    if (Log.Verbose)   // the interpolated reads are cross-process
+                    if (Log.Verbose)
                         Log.Debug($"minimize-start 0x{hwnd:X} "
                                   + $"[{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}]"
                                   + ClickAge());
@@ -175,7 +263,6 @@ internal sealed class WinEventWatcher : IDisposable
                 case NativeMethods.EVENT_OBJECT_UNCLOAKED:
                     if (idObject == NativeMethods.OBJID_WINDOW) Handlers.ObjectUncloak?.Invoke(hwnd);
                     break;
-
             }
         }
         catch (Exception ex)

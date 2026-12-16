@@ -84,15 +84,40 @@ internal static class CrossProc
     public static void Post(IntPtr hwnd, Op op, Action<bool>? done = null, bool allowVisible = false,
         bool urgent = false)
     {
-        // Ordering is a PER-WINDOW property, not a per-lane one (see HwndGates), so an
-        // urgent job may use ANY idle lane: hudling it into its hash lane put it behind a
-        // 300-400ms write that belonged to a completely unrelated window — measured as
-        // first attempts waiting 157ms (p50) and up to 1250ms while eleven helper windows
-        // retried. A window gets exactly ONE chance to be dark before its first
-        // composition; that chance must not queue behind anybody else's retry.
-        var lane = urgent ? PickIdleLane(hwnd) : HashLane(hwnd);
-        (urgent ? Urgent[lane] : Queues[lane])
-            .Enqueue(new Job(hwnd, op, done, allowVisible, Environment.TickCount64, urgent));
+        // EVERY job goes to the least-loaded idle lane. A hashed lane was a head-of-line
+        // blocker: one hung window's 1s SetWindowLong stalled unrelated windows hashed
+        // to the same lane. Per-window FIFO is preserved by running at most one job per
+        // hwnd at a time (HwndState); the next job is dispatched only after the previous
+        // one finished, so a dim can never overtake its restore.
+        var job = new Job(hwnd, op, done, allowVisible, Environment.TickCount64, urgent);
+        var st = States.GetOrAdd(hwnd, static _ => new HwndState());
+        lock (st.Gate)
+        {
+            st.Pending.Enqueue(job);
+            if (st.Running) return;
+            st.Running = true;
+            DispatchLocked(st);
+        }
+    }
+
+    private sealed class HwndState
+    {
+        public readonly object Gate = new();
+        public readonly Queue<Job> Pending = new();
+        public bool Running;
+    }
+
+    private static readonly ConcurrentDictionary<IntPtr, HwndState> States = new();
+
+    private static void DispatchLocked(HwndState st)
+    {
+        if (!st.Pending.TryDequeue(out var next))
+        {
+            st.Running = false;
+            return;
+        }
+        var lane = PickIdleLane(next.Hwnd);
+        Queues[lane].Enqueue(next);
         Wake[lane].Set();
     }
 
@@ -217,6 +242,8 @@ internal static class CrossProc
                     Log.Debug($"lane {lane} {job.Kind} 0x{job.Hwnd:X} wait={waited}ms run={ran}ms ok={ok} "
                               + $"u={(job.Urgent ? 1 : 0)}");
                 }
+                // The hwnd's next job is dispatched only after this one finished, so
+                // FIFO per window is preserved regardless of which lane it picked.
                 try
                 {
                     job.Done?.Invoke(ok);
@@ -224,6 +251,13 @@ internal static class CrossProc
                 catch (Exception ex)
                 {
                     Log.Debug($"cross-proc continuation for 0x{job.Hwnd:X} failed: {ex.Message}");
+                }
+                finally
+                {
+                    if (States.TryGetValue(job.Hwnd, out var st))
+                    {
+                        lock (st.Gate) DispatchLocked(st);
+                    }
                 }
             }
         }

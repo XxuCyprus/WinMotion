@@ -67,6 +67,15 @@ internal sealed class RectCache : IDisposable
         return false;
     }
 
+    /// <summary>Seeds the cache during the startup inventory so the first minimize of a
+    /// window that was already open has a real rectangle instead of falling back native.</summary>
+    public void Seed(IntPtr hwnd, DRect full, DRect visible)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        if (!full.IsValid && !visible.IsValid) return;
+        _entries[hwnd] = new Entry(full, visible);
+    }
+
     public void Start()
     {
         _thread = new Thread(ThreadMain) { Name = "WinMotion-RectCache", IsBackground = true };

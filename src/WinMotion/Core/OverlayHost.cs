@@ -44,11 +44,13 @@ internal sealed class OverlayHost : Form
         {
             var cp = base.CreateParams;
             cp.Style = unchecked((int)NativeMethods.WS_POPUP);
+            // NOT WS_EX_TOPMOST: the layer is placed relative to its target/foreground.
+            // A global topmost layer painted copies (and their frozen frames) over the
+            // user's current window even for background/MovedOn landings.
             cp.ExStyle |= unchecked((int)(
                 NativeMethods.WS_EX_LAYERED |
                 NativeMethods.WS_EX_TRANSPARENT |
                 NativeMethods.WS_EX_NOACTIVATE |
-                NativeMethods.WS_EX_TOPMOST |
                 NativeMethods.WS_EX_TOOLWINDOW));
             return cp;
         }
@@ -78,24 +80,42 @@ internal sealed class OverlayHost : Form
     /// definition, still composited, so the surface stays warm); raising is a z-order
     /// change and costs well under a millisecond.
     /// </summary>
-    public void ShowForFlight()
+    public void ShowForFlight(IntPtr target, bool claimed)
     {
-        // Pictures that are still inside their hold stay.
-        //
-        // This used to clear EVERY picture, on the reasoning that a new flight means no
-        // picture can still be legitimate. That reasoning is false whenever two gestures
-        // overlap: window A lands (freeze, 48–96ms hold, its not-yet-repainted surface is
-        // behind that picture), and window B takes off inside that hold — the blanket
-        // clear exposed A's bare surface for the rest of A's hold, which is the "闪白/
-        // 闪桌面" seen exactly when clicking two dock icons in quick succession. Live
-        // slots are dropped by their own landing; expired ones are garbage by definition.
         ClearExpiredFreezes();
         var bounds = NativeMethods.GetVirtualScreenBounds();
-        NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST,
+        var insertAfter = ChooseInsertAfter(target, claimed);
+        NativeMethods.SetWindowPos(Handle, insertAfter,
             (int)bounds.X + EdgeInset, (int)bounds.Y + EdgeInset,
             (int)bounds.W - EdgeInset * 2, (int)bounds.H - EdgeInset * 2,
             NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
     }
+
+    /// <summary>Place the layer in the band of its target: claimed flights above the
+    /// foreground/taskbar (topmost only when the target is topmost), background/MovedOn
+    /// flights directly below the foreground so they never cover it.</summary>
+    public static IntPtr ChooseInsertAfter(IntPtr target, bool claimed)
+    {
+        var fg = NativeMethods.GetForegroundWindow();
+        var targetTopmost = target != IntPtr.Zero && IsTopmost(target);
+        if (claimed)
+        {
+            var reference = fg != IntPtr.Zero ? fg : NativeMethods.FindWindowW("Shell_TrayWnd", null);
+            if (reference == IntPtr.Zero) return IntPtr.Zero;
+            if (IsTopmost(reference) || targetTopmost) return NativeMethods.HWND_TOPMOST;
+            var above = NativeMethods.GetWindow(reference, NativeMethods.GW_HWNDPREV);
+            return above != IntPtr.Zero ? above : NativeMethods.HWND_TOP;
+        }
+        if (fg == IntPtr.Zero || fg == target) return NativeMethods.HWND_TOP;
+        // A topmost foreground (media player, game overlay): normal-band HWND_TOP stays
+        // BELOW it without inserting a normal window into the topmost band.
+        if (IsTopmost(fg) && !targetTopmost) return NativeMethods.HWND_TOP;
+        return fg;
+    }
+
+    private static bool IsTopmost(IntPtr hwnd)
+        => hwnd != IntPtr.Zero
+           && (NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOPMOST) != 0;
 
     /// <summary>
     /// Slot the host directly BELOW <paramref name="above"/> in the z-order.
@@ -144,15 +164,7 @@ internal sealed class OverlayHost : Form
         public IntPtr Hwnd;
         public Bitmap? Img;
         public Point At;
-        /// <summary>Last moment this picture can be legitimate.
-        ///
-        /// A landing holds its picture for FreezeHoldMs (48–96ms) and then calls
-        /// ClearFreeze itself, so expiry is only the safety net for a landing whose
-        /// release path was missed. It exists so that "a flight started" no longer has
-        /// to mean "every picture on this surface is garbage": that blanket clear is
-        /// what tore the cover off window A while window B took off within the same
-        /// 48ms, and A's not-yet-painted surface was exposed for the rest of its hold.
-        /// </summary>
+        public int W, H;
         public long ExpiresAtMs;
     }
 
@@ -178,45 +190,106 @@ internal sealed class OverlayHost : Form
     public bool FreezeAt(IntPtr hwnd, DRect screenRect)
     {
         if (!screenRect.IsValid || screenRect.W < 16 || screenRect.H < 16) return false;
-        var origin = NativeMethods.GetVirtualScreenBounds();
+        var bmp = CaptureScreenLayered((int)Math.Round(screenRect.X),
+            (int)Math.Round(screenRect.Y), (int)Math.Round(screenRect.W), (int)Math.Round(screenRect.H));
+        if (bmp == null) return false;
+        return InstallFreeze(hwnd, screenRect, bmp);
+    }
+
+    /// <summary>Capture on a worker thread, then install + paint on the host thread.
+    /// The whole-window BitBlt + readback used to run synchronously on the watcher
+    /// thread, directly on the landing critical path.</summary>
+    public void FreezeAtAsync(IntPtr hwnd, DRect screenRect, Action<bool> done)
+    {
+        if (!screenRect.IsValid || screenRect.W < 16 || screenRect.H < 16) { done(false); return; }
+        var x = (int)Math.Round(screenRect.X);
+        var y = (int)Math.Round(screenRect.Y);
         var w = (int)Math.Round(screenRect.W);
         var h = (int)Math.Round(screenRect.H);
+        _ = Task.Run(() =>
+        {
+            var bmp = CaptureScreenLayered(x, y, w, h);
+            if (bmp == null) { done(false); return; }
+            var posted = BeginOnHost(() =>
+            {
+                var ok = InstallFreeze(hwnd, screenRect, bmp);
+                if (!ok) bmp.Dispose();
+                done(ok);
+            });
+            if (!posted) { bmp.Dispose(); done(false); }
+        });
+    }
+
+    private bool InstallFreeze(IntPtr hwnd, DRect screenRect, Bitmap bmp)
+    {
+        var origin = NativeMethods.GetVirtualScreenBounds();
+        var w = bmp.Width;
+        var h = bmp.Height;
         var at = new Point((int)Math.Round(screenRect.X) - (int)origin.X - EdgeInset,
                            (int)Math.Round(screenRect.Y) - (int)origin.Y - EdgeInset);
-        // The host is EdgeInset smaller than the virtual screen on every edge. A window
-        // that pokes outside it cannot be photographed completely, and drawing the part
-        // we did get would be a lie laid over the app.
         var inside = at.X >= 0 && at.Y >= 0
                      && at.X + w <= ClientSize.Width && at.Y + h <= ClientSize.Height;
-        var bmp = CaptureScreenLayered((int)Math.Round(screenRect.X),
-            (int)Math.Round(screenRect.Y), w, h);
-        if (bmp == null) return false;
-        // A uniform capture is only suspicious where it could have missed the copy: inside
-        // the host the copy is guaranteed to be in the readback (the host is topmost while
-        // flying), so a flat result there is simply a flat window — a dark editor, a white
-        // document — and refusing it would bring the flash back exactly where the contrast
-        // is largest.
         if (!inside && IsFlat(bmp))
         {
-            bmp.Dispose();
             Log.Debug($"freeze refused 0x{hwnd:X}: {w}x{h} outside the host came back uniform");
             return false;
         }
         lock (_freezes)
         {
-            DropLocked(f => f.Hwnd == hwnd);       // a newer landing replaces its own only
+            DropLocked(f => f.Hwnd == hwnd);
             _freezes.Add(new FreezeSlot
             {
                 Hwnd = hwnd,
                 Img = bmp,
                 At = at,
-                // hold (≤96ms) + reveal + margin, and still far below the 600ms that let
-                // one gesture inherit the previous window's picture (see ShowForFlight)
-                ExpiresAtMs = Environment.TickCount64 + 400,
+                W = w,
+                H = h,
+                ExpiresAtMs = Environment.TickCount64 + 1200,
             });
         }
         RepaintNow();
         return true;
+    }
+
+    /// <summary>Moves/resizes a frozen picture to the window's LIVE rectangle so the
+    /// cover stays exactly over the window it stands in for until the reveal.</summary>
+    public bool AlignFreeze(IntPtr hwnd, DRect screenRect)
+    {
+        if (!screenRect.IsValid) return false;
+        var origin = NativeMethods.GetVirtualScreenBounds();
+        var w = (int)Math.Round(screenRect.W);
+        var h = (int)Math.Round(screenRect.H);
+        if (w < 16 || h < 16) return false;
+        var at = new Point((int)Math.Round(screenRect.X) - (int)origin.X - EdgeInset,
+                           (int)Math.Round(screenRect.Y) - (int)origin.Y - EdgeInset);
+        var changed = false;
+        lock (_freezes)
+        {
+            foreach (var f in _freezes)
+            {
+                if (f.Hwnd != hwnd || f.Img == null) continue;
+                if (f.At == at && f.W == w && f.H == h) return true;
+                f.At = at;
+                f.W = w;
+                f.H = h;
+                f.ExpiresAtMs = Environment.TickCount64 + 1200;
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) return false;
+        RepaintNow();
+        return true;
+    }
+
+    public bool HasFreeze(IntPtr hwnd)
+    {
+        lock (_freezes)
+        {
+            foreach (var f in _freezes)
+                if (f.Hwnd == hwnd && f.Img != null) return true;
+        }
+        return false;
     }
 
     /// <summary>Drops one window's picture. Host thread; no-op when nothing is frozen.</summary>
@@ -323,11 +396,22 @@ internal sealed class OverlayHost : Form
                 System.Drawing.Imaging.PixelFormat.Format32bppRgb);
             try
             {
-                var row = new byte[w * 4];
-                for (var i = 0; i < h; i++)
+                // The DIB is top-down (negative height) and the lock is 32bpp with a
+                // contiguous stride in the overwhelming majority of cases: copy once.
+                if (data.Stride == w * 4)
                 {
-                    Marshal.Copy(IntPtr.Add(bits, i * w * 4), row, 0, row.Length);
-                    Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, i * data.Stride), row.Length);
+                    var buf = new byte[w * h * 4];
+                    Marshal.Copy(bits, buf, 0, buf.Length);
+                    Marshal.Copy(buf, 0, data.Scan0, buf.Length);
+                }
+                else
+                {
+                    var row = new byte[w * 4];
+                    for (var i = 0; i < h; i++)
+                    {
+                        Marshal.Copy(IntPtr.Add(bits, i * w * 4), row, 0, row.Length);
+                        Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, i * data.Stride), row.Length);
+                    }
                 }
             }
             finally
@@ -399,7 +483,7 @@ internal sealed class OverlayHost : Form
                 // 1.5-2.0x too large, so the frozen picture extends past the window it is
                 // standing in for and the hand-over lands on the wrong rectangle.
                 e.Graphics.DrawImage(f.Img,
-                    new Rectangle(f.At.X, f.At.Y, f.Img.Width, f.Img.Height),
+                    new Rectangle(f.At.X, f.At.Y, f.W, f.H),
                     0, 0, f.Img.Width, f.Img.Height, GraphicsUnit.Pixel);
             }
         }
@@ -440,18 +524,18 @@ internal sealed class OverlayHost : Form
     public void PostPump() => NativeMethods.PostMessageW(Handle, WmPump, IntPtr.Zero, IntPtr.Zero);
 
     /// <summary>Marshals an action onto the host (watcher) thread.</summary>
-    public void BeginOnHost(Action action)
+    /// <summary>Returns false when the host is gone and the action was NOT queued. Callers
+    /// that swallowed a click must then honour it themselves instead of letting it vanish.</summary>
+    public bool BeginOnHost(Action action)
     {
         try
         {
+            if (IsDisposed || !IsHandleCreated) return false;
             _ = BeginInvoke(action);
+            return true;
         }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (InvalidOperationException)
-        {
-        }
+        catch (ObjectDisposedException) { return false; }
+        catch (InvalidOperationException) { return false; }
     }
 
     [StructLayout(LayoutKind.Sequential)]

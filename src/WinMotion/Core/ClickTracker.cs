@@ -93,8 +93,24 @@ internal sealed class ClickTracker : IDisposable
     /// </summary>
     private int _lastEventTick = Environment.TickCount;
 
-    private NativeMethods.POINT _probePos;
-    private int _deadStrikes;
+    /// <summary>Tick of the last WM_LBUTTONDOWN the hook actually delivered — logged only.
+    /// Liveness is decided by the press SEQUENCE (see ClickLiveness), never by this time.</summary>
+    private int _lastHookPressTick = Environment.TickCount;
+    private long _hookPressSeq;
+    private readonly ClickLiveness _liveness = new();
+    private readonly object _restartGate = new();
+    private volatile bool _suspended;
+    private long _rearmCount;
+    public long RearmCount => Interlocked.Read(ref _rearmCount);
+    public bool IsInstalled => !_disposed && !_suspended && Volatile.Read(ref _hook) != IntPtr.Zero;
+
+    // Drag hand-off ordering: the injected down must reach the shell before a physical up
+    // is let through, otherwise Explorer receives an orphan up (or an orphan down).
+    private bool _handOffDownSent;
+    private bool _handOffSwallowUp;
+    private readonly List<NativeMethods.LowLevelMouseProc> _roots = new();
+    private int _consecutiveInstallFailures;
+    private const int VK_LBUTTON = 0x01;
 
     /// <summary>A gesture older than this is not a gesture any more.</summary>
     ///
@@ -126,6 +142,47 @@ internal sealed class ClickTracker : IDisposable
                 Name = "WinMotion-ClickHook",
             };
             _thread.Start();
+            if (_aliveThread == null)
+            {
+                _aliveThread = new Thread(AliveLoop)
+                {
+                    IsBackground = true,
+                    Name = "WinMotion-ClickAlive",
+                };
+                _aliveThread.Start();
+            }
+        }
+    }
+
+    private Thread? _aliveThread;
+
+    /// <summary>
+    /// Samples the physical left button every 25ms and compares it with the hook's
+    /// press SEQUENCE. The hook is missing when a real press is held for 200ms and the
+    /// hook never delivered a WM_LBUTTONDOWN for it; a short press the sampler did see
+    /// without any hook event re-arms once on release. A healthy hook that DID deliver
+    /// the press never re-arms, however long the button is held.
+    /// </summary>
+    private void AliveLoop()
+    {
+        while (!_disposed)
+        {
+            try
+            {
+                Thread.Sleep(25);
+                if (_disposed) break;
+                var down = (NativeMethods.GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                var now = Environment.TickCount;
+                var seq = Volatile.Read(ref _hookPressSeq);
+                if (!_liveness.Observe(down, now, seq)) continue;
+                if (_suspended) continue;
+                Interlocked.Increment(ref _rearmCount);
+                Log.Info($"click tracker: physical press held/seen with no hook event "
+                         + $"(hookSeq={seq} lastHookPress={now - Volatile.Read(ref _lastHookPressTick)}ms ago) — re-arming");
+                try { RestartHook(); }
+                catch (Exception ex) { Log.Error($"click tracker: re-arm failed: {ex.Message}"); }
+            }
+            catch { /* the sampler must outlive any probe error */ }
         }
     }
 
@@ -133,10 +190,35 @@ internal sealed class ClickTracker : IDisposable
     {
         var myGen = Interlocked.Increment(ref _generation);
         _threadId = NativeMethods.GetCurrentThreadId();
-        _proc = Proc;
-        var hook = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, _proc, IntPtr.Zero, 0);
+        NativeMethods.LowLevelMouseProc proc = (nCode, wParam, lParam) => Proc(nCode, wParam, lParam, myGen);
+        _proc = proc;
+        // Keep the current and previous delegate alive: a replacement thread may publish
+        // a new one while the old hook is still installed; trimming all older roots keeps
+        // the list bounded while never freeing a delegate the OS may still call.
+        lock (_gate)
+        {
+            _roots.Add(proc);
+            while (_roots.Count > 2) _roots.RemoveAt(0);
+        }
+        var hook = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, proc, IntPtr.Zero, 0);
         lock (_gate) _hook = hook;
-        Log.Debug($"click tracker hook: {hook != IntPtr.Zero}");
+        if (hook == IntPtr.Zero)
+        {
+            var err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            Log.Error($"click tracker hook install failed (err={err}) — retrying with backoff");
+            _consecutiveInstallFailures++;
+            var delay = _consecutiveInstallFailures switch { 1 => 1000, 2 => 2000, 3 => 5000, _ => 10000 };
+            lock (_gate) { _thread = null; }
+            _threadId = 0;
+            if (!_disposed)
+            {
+                try { System.Threading.Thread.Sleep(delay); } catch { }
+                Start();
+            }
+            return;
+        }
+        _consecutiveInstallFailures = 0;
+        Log.Debug($"click tracker hook: true");
 
         int r;
         while ((r = NativeMethods.GetMessageW(out var msg, IntPtr.Zero, 0, 0)) > 0)
@@ -165,7 +247,6 @@ internal sealed class ClickTracker : IDisposable
         // thread owns _proc/_threadId now, and they are its GC root and its quit address
         if (Interlocked.Read(ref _generation) == myGen)
         {
-            _proc = null;
             _threadId = 0;
         }
 
@@ -194,90 +275,70 @@ internal sealed class ClickTracker : IDisposable
     /// </summary>
     public void EmergencyUnhook()
     {
+        _suspended = true;
         var hook = _hook;
         _hook = IntPtr.Zero;
         if (hook != IntPtr.Zero) _ = NativeMethods.UnhookWindowsHookEx(hook);
     }
 
+    /// <summary>Guardian stall path: stop both the hook and any automatic re-arm.</summary>
+    public void Suspend() => _suspended = true;
+
+    /// <summary>Guardian recovery path: allow re-arming and install a fresh hook.</summary>
+    public void Resume()
+    {
+        _suspended = false;
+        _liveness.Reset();
+        RestartHook();
+    }
+
     /// <summary>Guardian recovery path: re-arm the hook on a fresh pump thread.</summary>
     public void RestartHook()
     {
-        EmergencyUnhook();
-        // let the old pump drain away instead of parking it in GetMessage forever —
-        // one leaked parked thread per guardian episode otherwise
-        var oldId = _threadId;
-        if (oldId != 0) NativeMethods.PostThreadMessageW(oldId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
-        lock (_gate)
+        lock (_restartGate)
         {
-            _thread = null;
+            if (_disposed) return;
+            // Install the replacement BEFORE tearing the old hook down. The old sequence
+            // (unhook -> quit old pump -> start new) left a real window in which presses were
+            // invisible, which is the "click does nothing" report.
+            var oldHook = _hook;
+            var oldId = _threadId;
+            lock (_gate) _thread = null;
+            Start();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 400)
+            {
+                var cur = _hook;
+                if (cur != IntPtr.Zero && cur != oldHook) break;
+                Thread.Sleep(5);
+            }
+            var installed = _hook;
+            if (installed != IntPtr.Zero && installed != oldHook)
+            {
+                if (oldHook != IntPtr.Zero) _ = NativeMethods.UnhookWindowsHookEx(oldHook);
+                if (oldId != 0) NativeMethods.PostThreadMessageW(oldId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            }
+            else
+            {
+                Log.Error("click tracker: replacement hook did not install — old hook left in place");
+            }
         }
-        Start();
     }
 
     /// <summary>
-    /// Is the hook still watching? Called from the watcher's 1s housekeeping.
-    ///
-    /// A dropped low-level hook is INVISIBLE: the OS does not report it, our pump thread
-    /// keeps running (so the guardian's heartbeat never stalls), and every symptom looks
-    /// like "the user did not click" — no origin, no minimize, no restore, forever. Before
-    /// this, the only cure was restarting the application.
-    ///
-    /// The evidence used here is: the CURSOR MOVED, a REAL input event happened at the
-    /// same time, and yet no hook event arrived. The third condition is what makes it
-    /// evidence — cursor position alone proves nothing, because SetCursorPos moves the
-    /// pointer without queueing any input (and therefore without generating a hook event,
-    /// which is precisely what we are testing for). GetLastInputInfo supplies the missing
-    /// half: it is stamped only by input that actually reached the session.
-    /// (Deliberately not a synthetic-injection probe: a 1px jiggle would be visible, and a
-    /// zero-delta move is coalesced away by the input stack.)
-    ///
-    /// Two consecutive strikes are required, so a single odd sample — a probe landing in
-    /// the same millisecond as the movement, a hook briefly starved by a busy queue —
-    /// cannot restart a perfectly healthy hook.
+    /// Is the hook still installed? Called from the watcher's 1s housekeeping; the
+    /// sequence-based liveness loop (AliveLoop) is the automatic re-arm path. Returns
+    /// false when the hook is gone or suspended, so the caller can log/recover instead
+    /// of discarding the answer.
     /// </summary>
-    public bool VerifyAlive()
+    public bool VerifyAlive() => IsInstalled;
+
+    /// <summary>Watchdog recovery when liveness reported the hook missing.</summary>
+    public void RecoverIfMissing()
     {
-        if (_disposed) return true;
-        if (!NativeMethods.GetCursorPos(out var p)) return true;
-        var moved = p.X != _probePos.X || p.Y != _probePos.Y;
-        _probePos = p;
-        if (!moved) { _deadStrikes = 0; return true; }
-        if (Environment.TickCount - System.Threading.Volatile.Read(ref _lastEventTick) <= HookSilenceMs)
-        {
-            _deadStrikes = 0;
-            return true;
-        }
-        // The pointer moved AND the hook has been silent — but that is not yet evidence.
-        // SetCursorPos (automation, remote-control clients, our own ClickProbe, a window
-        // manager restoring a layout) moves the pointer WITHOUT putting anything on the
-        // input queue, so it produces no hook event by construction. Keying on cursor
-        // movement alone therefore restarts a perfectly healthy hook: measured as three
-        // false re-arms inside 6.5s of a scripted 26px move, each one writing ERR and
-        // (worse) leaving a ~1s window in which presses are not seen at all.
-        //
-        // GetLastInputInfo is the discriminator: it is stamped only by a real input
-        // event reaching the session. If nothing real arrived within the silence window,
-        // the movement was programmatic and says nothing about the hook.
-        var li = new NativeMethods.LASTINPUTINFO
-        {
-            cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.LASTINPUTINFO>(),
-        };
-        if (!NativeMethods.GetLastInputInfo(ref li)) { _deadStrikes = 0; return true; }
-        // dwTime is a 32-bit tick count, the same domain as Environment.TickCount: the
-        // unchecked subtraction is wrap-safe across the 24.9-day rollover.
-        var lastInputAge = unchecked((uint)(Environment.TickCount - (int)li.dwTime));
-        if (lastInputAge > HookSilenceMs) { _deadStrikes = 0; return true; }
-        if (++_deadStrikes < 2) return true;
-        _deadStrikes = 0;
-        Log.Info($"click tracker: real input {lastInputAge}ms ago and the cursor moved, but no hook event for "
-                 + $"{Environment.TickCount - System.Threading.Volatile.Read(ref _lastEventTick)}ms "
-                 + "— the OS dropped the hook, re-arming it");
-        // grace for the replacement: without it a hook that cannot be installed at all
-        // (a locked-down session) would be torn down and rebuilt every other second
-        System.Threading.Volatile.Write(ref _lastEventTick, Environment.TickCount);
+        if (_disposed || _suspended || IsInstalled) return;
         try { RestartHook(); }
-        catch (Exception ex) { Log.Error($"click tracker: re-arm failed: {ex.Message}"); }
-        return false;
+        catch (Exception ex) { Log.Error($"click tracker: watchdog re-arm failed: {ex.Message}"); }
     }
 
     /// <summary>
@@ -296,31 +357,57 @@ internal sealed class ClickTracker : IDisposable
     /// </summary>
     private void HandOffToShell(NativeMethods.POINT at)
     {
-        try
+        lock (_gate)
         {
-            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTDOWN, 0, 0, 0,
-                (UIntPtr)(ulong)NativeMethods.ReplayMarker.ToInt64());
+            _handOffDownSent = false;
+            _handOffSwallowUp = false;
         }
-        catch (Exception ex)
+        // Never inject inside the low-level hook callback: mouse_event can block on the
+        // input queue and overrunning LowLevelHooksTimeout makes Windows silently drop
+        // the hook. Defer the whole hand-off to the thread pool.
+        _ = Task.Run(() =>
         {
-            // no synthetic press ⇒ the shell cannot start a drag. Swallow nothing further:
-            // the release will pass through as a lone up, which every UI ignores, so the
-            // worst case is "this drag did nothing" — never a stuck button.
-            Log.Debug($"drag hand-off failed: {ex.Message}");
-        }
-        Log.Debug($"press: hand-off to the shell at ({at.X},{at.Y}) — Explorer owns the drag");
-        var off = PressHandedOff;
-        if (off != null)
-        {
-            try { off(); }
-            catch (Exception ex) { Log.Debug($"hand-off notify failed: {ex.Message}"); }
-        }
+            try
+            {
+                // Inject the down FIRST, then decide whether the physical up already
+                // arrived and was swallowed. A physical up must never reach Explorer
+                // before the injected down, and the injected down must never be orphaned.
+                NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTDOWN, 0, 0, 0,
+                    (UIntPtr)(ulong)NativeMethods.ReplayMarker.ToInt64());
+                bool swallowUp;
+                lock (_gate)
+                {
+                    _handOffDownSent = true;
+                    swallowUp = _handOffSwallowUp;
+                    _handOffSwallowUp = false;
+                }
+                if (swallowUp)
+                {
+                    NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTUP, 0, 0, 0,
+                        (UIntPtr)(ulong)NativeMethods.ReplayMarker.ToInt64());
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug($"drag hand-off failed: {ex.Message}");
+            }
+            Log.Debug($"press: hand-off to the shell at ({at.X},{at.Y}) — Explorer owns the drag");
+            var off = PressHandedOff;
+            if (off != null)
+            {
+                try { off(); }
+                catch (Exception ex) { Log.Debug($"hand-off notify failed: {ex.Message}"); }
+            }
+        });
     }
 
-    private IntPtr Proc(int nCode, IntPtr wParam, IntPtr lParam)
+    private IntPtr Proc(int nCode, IntPtr wParam, IntPtr lParam, long generation)
     {
-        // Liveness evidence, before anything can early-return: every event the hook sees
-        // is a heartbeat, and the absence of them is what VerifyAlive looks for.
+        // A dying generation may still receive events while the replacement hook is being
+        // installed. It must only pass them through — never mutate shared state.
+        if (generation != Interlocked.Read(ref _generation))
+            return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+        // Liveness evidence, before anything can early-return.
         System.Threading.Volatile.Write(ref _lastEventTick, Environment.TickCount);
         if (nCode >= 0)
         {
@@ -372,11 +459,28 @@ internal sealed class ClickTracker : IDisposable
             }
             if (msg == NativeMethods.WM_LBUTTONUP)
             {
+                if (_pressDragged)
+                {
+                    bool swallow;
+                    lock (_gate)
+                    {
+                        if (!_handOffDownSent)
+                        {
+                            _handOffSwallowUp = true;
+                            swallow = true;
+                        }
+                        else
+                        {
+                            _pressDragged = false;
+                            swallow = false;
+                        }
+                    }
+                    if (swallow) return new IntPtr(1); // worker will inject up after down
+                    return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+                }
                 if (!_pressOwned)
                 {
-                    // not our gesture: after a hand-off this is the synthetic press's
-                    // release, otherwise a normal click that was never ours
-                    _pressDragged = false;
+                    // not our gesture: a normal click that was never ours
                     return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
                 }
                 if (Environment.TickCount - _pressDownTick > PressMaxHoldMs)
@@ -443,7 +547,9 @@ internal sealed class ClickTracker : IDisposable
                     // the native path instead of this code.
                     if (info.dwExtraInfo != NativeMethods.ReplayMarker)
                     {
+                        Interlocked.Increment(ref _hookPressSeq);
                         Log.Debug($"hook: saw LDN at ({info.pt.X},{info.pt.Y})");
+                        Volatile.Write(ref _lastHookPressTick, Environment.TickCount);
                         _pressX = info.pt.X;
                         _pressY = info.pt.Y;
                         var handler = PressStarted;

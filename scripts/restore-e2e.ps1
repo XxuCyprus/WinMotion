@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     End-to-end proof of the dock-click restore: minimize a real window, click its REAL
@@ -36,7 +36,11 @@ param(
     # rapid dock clicks: an odd count from an iconic window must leave it VISIBLE,
     # an even count must leave it minimized
     [int]$Clicks = 1,
-    [int]$GapMs = 230
+    [int]$GapMs = 230,
+    # The script has always asked the running instance to exit. That is convenient for
+    # an unattended run and terrible for a user who started it while using the app, so
+    # it now requires an explicit opt-in and refuses otherwise.
+    [switch]$QuitRunning
 )
 
 $ErrorActionPreference = 'Continue'
@@ -74,20 +78,26 @@ if (-not $SkipBuild) {
 
 # Ask, never kill: a running instance owns the single-instance lock, and running the
 # test against it would silently test whatever binary that instance was built from.
-& $exe --quit 2>$null | Out-Null
-for ($i = 0; $i -lt 40; $i++) {
-    if (-not (Get-Process WinMotion -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 100
-}
 if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
-    Write-Output 'E2E-INVALID: a WinMotion instance is running and did not exit — close it and retry'
-    exit 2
+    if (-not $QuitRunning) {
+        Write-Output 'E2E-INVALID: a WinMotion instance is already running — pass -QuitRunning to ask it to exit'
+        exit 2
+    }
+    & $exe --quit 2>$null | Out-Null
+    for ($i = 0; $i -lt 40; $i++) {
+        if (-not (Get-Process WinMotion -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
+        Write-Output 'E2E-INVALID: a WinMotion instance is running and did not exit — close it and retry'
+        exit 2
+    }
 }
 
 if (-not (Test-Path $log)) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
 $mark = if (Test-Path $log) { (Get-Item $log).Length } else { 0 }
 
-$script:instance = Start-Process $exe -ArgumentList '--verbose' -PassThru
+$script:instance = Start-Process $exe -PassThru
 Start-Sleep -Seconds 2
 $script:target = Start-Process $demo -PassThru
 $hwnd = [IntPtr]::Zero
@@ -149,18 +159,41 @@ $fs.Seek($mark, 'Begin') | Out-Null
 $reader = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
 $slice = $reader.ReadToEnd(); $reader.Dispose()
 $allLines = @($slice -split "`r?`n" | Where-Object { $_ -ne '' })
-$lines = @($allLines | Where-Object { $_ -match 'hook: saw|click |restore|landing|reveal|watchdog|interrupt|anim skip' })
+$lines = @($allLines | Where-Object { $_ -match 'gesture |claim |activate |raise |restore anim|flight |landing |reveal|watchdog|anim skip|open native' })
 Write-Output '--- log ---'
 $lines | Select-Object -Last 30 | ForEach-Object { Write-Output $_ }
 
 # Evidence that WinMotion, not Windows, performed the gesture. `own restore` is logged
 # the moment the hook consumes a press; `restore anim` when the flight starts.
-$ownRestore = @($allLines | Where-Object { $_ -match 'own restore|restore anim' })
+$ownRestore = @($allLines | Where-Object { $_ -match 'gesture .*click#|restore anim|flight (open|min|restore)' })
 if ($ownRestore.Count -eq 0) {
-    Write-Output 'E2E-INVALID: the click was never consumed by WinMotion — this run exercised the native restore'
+    Write-Output 'E2E-INVALID: the click was never consumed by WinMotion — no gesture/restore log lines'
     exit 2
 }
 Write-Output ("flight evidence: {0} line(s)" -f $ownRestore.Count)
+
+# Per-click accounting (owned toggle state machine): every click must produce one
+# gesture line and one desired flip; a swallowed click that produced nothing shows up
+# here even when the final state happens to match.
+$hwndHex = ("{0:X}" -f $hwnd.ToInt64())
+$gestures = @($allLines | Where-Object { $_ -match ("gesture 0x{0}: click#" -f $hwndHex) })
+Write-Output ("gesture lines for target: {0} (expected {1})" -f $gestures.Count, $Clicks)
+if ($gestures.Count -ne $Clicks) {
+    Write-Output 'E2E-FAIL: a swallowed click did not produce a state flip'
+    exit 1
+}
+if ($gestures.Count -gt 0) {
+    $want = if ($gestures[0] -match 'desired=Visible') { 'Visible' } else { 'Minimized' }
+    $bad = 0
+    foreach ($g in $gestures) {
+        if ($g -notmatch ("desired={0}" -f $want)) { $bad++ }
+        $want = if ($want -eq 'Visible') { 'Minimized' } else { 'Visible' }
+    }
+    if ($bad -gt 0) {
+        Write-Output ("E2E-FAIL: {0} click(s) did not alternate the desired state" -f $bad)
+        exit 1
+    }
+}
 
 # The landing owns the DWM transition flag and hands it back 160ms after the reveal.
 # If the 1s watchdog had to do it, the landing's ownership test is broken again — and
@@ -176,6 +209,22 @@ if ($summary.Count -eq 0) {
 if ($summary[-1] -match 'transitions-lifted-by-watchdog=(\d+)' -and [int]$Matches[1] -ne 0) {
     Write-Output ("E2E-FAIL: the watchdog lifted the transition suppression {0} time(s) — the landing never handed it back" -f $Matches[1])
     exit 1
+}
+if ($summary[-1] -match 'rearm-count=(\d+)' -and [int]$Matches[1] -ne 0) {
+    Write-Output ("E2E-FAIL: the click hook re-armed {0} time(s) during the run" -f $Matches[1])
+    exit 1
+}
+if ($summary[-1] -match 'late-dim-after-show=(\d+)' -and [int]$Matches[1] -ne 0) {
+    Write-Output ("E2E-FAIL: late-dim-after-show={0}" -f $Matches[1])
+    exit 1
+}
+if ($summary[-1] -match 'landing-rescue-stuck=(\d+)' -and [int]$Matches[1] -ne 0) {
+    Write-Output ("E2E-FAIL: landing rescue got stuck {0} time(s)" -f $Matches[1])
+    exit 1
+}
+if ($summary[-1] -notmatch 'open-landed=' -or $summary[-1] -notmatch 'dim-ledger-failed=') {
+    Write-Output 'E2E-INVALID: summary is missing the required diagnostic fields'
+    exit 2
 }
 
 $expectedVisible = ($Clicks % 2) -eq 1

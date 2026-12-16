@@ -76,8 +76,18 @@ internal static class Guardian
                     {
                         _stallStart = NowMs();
                         _dumpTaken = false;
-                        Note($"WATCHER STALL detected (no heartbeat for {gap}ms) — unhooking mouse, hiding overlay");
+                        Note($"WATCHER STALL detected (no heartbeat for {gap}ms) — suspending mouse hook, hiding overlay, restoring dims");
                         try { _clicks?.EmergencyUnhook(); } catch { /* never propagate */ }
+                        // A window still held at alpha 0 by the wedged watcher is invisible
+                        // with nobody left to restore it. Hand every dim back from this
+                        // independent thread; the ledger keeps any hung owner recoverable.
+                        try
+                        {
+                            WindowDimmer.RestoreAllAsync();
+                            WindowDimmer.FlushPendingTransitionsAsync();
+                            WindowDimmer.FlushWrites(800);
+                        }
+                        catch { /* never propagate */ }
                         if (_overlay != IntPtr.Zero)
                         {
                             try { _ = NativeMethods.ShowWindowAsync(_overlay, 0 /* SW_HIDE */); }
@@ -86,12 +96,22 @@ internal static class Guardian
                         if (!_dumpTaken) TakeDumpOnDedicatedThread();
                     }
                 }
-                else if (_stallStart != 0 && gap < PollMs)
+                else if (_stallStart != 0 && gap <= StallThresholdMs)
                 {
+                    // Recovery is any gap back under the stall threshold, not just under
+                    // one poll interval: a watcher that thawed during the poll sleeps was
+                    // healthy again but kept its overlay hidden / hook removed forever.
                     var lasted = NowMs() - _stallStart;
                     _stallStart = 0;
-                    Note($"watcher recovered after {lasted}ms — re-arming mouse hook");
-                    try { _clicks?.RestartHook(); } catch { /* never propagate */ }
+                    _dumpTaken = false;
+                    Note($"watcher recovered after {lasted}ms — resuming mouse hook and overlay");
+                    try { _clicks?.Resume(); } catch { /* never propagate */ }
+                    try
+                    {
+                        if (_overlay != IntPtr.Zero)
+                            _ = NativeMethods.ShowWindowAsync(_overlay, NativeMethods.SW_SHOWNOACTIVATE);
+                    }
+                    catch { /* never propagate */ }
                 }
             }
             catch
@@ -134,13 +154,24 @@ internal static class Guardian
 
             var path = Path.Combine(dir, $"watcher-hang-{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
             using var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-            _ = NativeMethods.MiniDumpWriteDump(
+            var ok = NativeMethods.MiniDumpWriteDump(
                 NativeMethods.GetCurrentProcess(),
                 (uint)Environment.ProcessId,
                 fs.SafeFileHandle.DangerousGetHandle(),
-                0 /* MiniDumpNormal */,
+                0x00001000 /* MiniDumpWithThreadInfo */,
                 IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-            Note($"minidump written: {Path.GetFileName(path)}");
+            var err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            fs.Flush(true);
+            var info = new FileInfo(path);
+            if (!ok || !info.Exists || info.Length == 0)
+            {
+                try { if (info.Exists) info.Delete(); } catch { /* best effort */ }
+                Note($"minidump FAILED: ok={ok} err={err} bytes={(info.Exists ? info.Length : 0)}");
+            }
+            else
+            {
+                Note($"minidump written: {Path.GetFileName(path)} ({info.Length} bytes, dumpType=0x1000)");
+            }
         }
         catch (Exception ex)
         {

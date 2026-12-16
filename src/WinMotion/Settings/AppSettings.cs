@@ -50,8 +50,10 @@ internal sealed class AppSettings
     /// user explicitly opts in.
     /// </summary>
     public string MinimizeRestoreMode { get; set; } = ModeOfficial;
+    /// <summary>Minimize AND restore share this one duration. The old separate
+    /// RestoreDurationMs was never shown in the UI and was then overridden by the burst
+    /// budget, so the setting and the actual flight disagreed.</summary>
     public int MinimizeDurationMs { get; set; } = 320;
-    public int RestoreDurationMs { get; set; } = 320;
 
     /// <summary>
     /// LEGACY — parsed and written for older settings files, but it no longer affects any
@@ -132,9 +134,8 @@ internal sealed class AppSettings
     private static void Sanitize(AppSettings s)
     {
         const int MinFlightMs = 150;
-        s.OpenDurationMs = Math.Clamp(s.OpenDurationMs, 80, 2000);
-        s.MinimizeDurationMs = Math.Clamp(s.MinimizeDurationMs, MinFlightMs, 2000);
-        s.RestoreDurationMs = Math.Clamp(s.RestoreDurationMs, MinFlightMs, 2000);
+        s.OpenDurationMs = Math.Clamp(s.OpenDurationMs, MinFlightMs, 900);
+        s.MinimizeDurationMs = Math.Clamp(s.MinimizeDurationMs, MinFlightMs, 900);
         s.Overshoot = Math.Clamp(s.Overshoot, 0, 0.35);
         s.StartOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0);
         s.StartScale = Math.Clamp(s.StartScale, 0.1, 1.0);
@@ -224,7 +225,6 @@ internal sealed class AppSettings
                 s.Overshoot = 0.0;
                 s.StartOpacity = 1.0;
                 s.MinimizeDurationMs = 320;
-                s.RestoreDurationMs = 320;
                 s.Preset = PresetMacos;
                 break;
 
@@ -237,7 +237,6 @@ internal sealed class AppSettings
                 s.Overshoot = 0.08;
                 s.StartOpacity = 1.0;
                 s.MinimizeDurationMs = 420;
-                s.RestoreDurationMs = 480;
                 s.Preset = PresetIos;
                 break;
         }
@@ -302,7 +301,6 @@ internal sealed class AppSettings
         s.StartOpacity = d.StartOpacity;
         s.MinimizeRestoreMode = d.MinimizeRestoreMode;
         s.MinimizeDurationMs = d.MinimizeDurationMs;
-        s.RestoreDurationMs = d.RestoreDurationMs;
         s.UnknownOriginFallback = d.UnknownOriginFallback;
         s.CardEnabled = d.CardEnabled;
         s.Preset = d.Preset;

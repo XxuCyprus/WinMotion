@@ -441,7 +441,10 @@ internal static class WindowDimmer
         if ((ex & NativeMethods.WS_EX_LAYERED) == 0) return false;
         if (!NativeMethods.GetLayeredWindowAttributes(hwnd, out var crKey, out var alpha, out var flags))
             return false;
-        if ((flags & NativeMethods.LWA_ALPHA) == 0 || alpha > 8) return false;
+        // Only a fully invisible stranded window is repaired. alpha <= 8 also matched
+        // apps' own fade-ins and HUDs (a 5%-opaque overlay is a designed state, not a
+        // leak), so the narrow condition is exactly zero.
+        if ((flags & NativeMethods.LWA_ALPHA) == 0 || alpha != 0) return false;
         _ = NativeMethods.SetLayeredWindowAttributes(hwnd, crKey, 255, flags);
         Log.Info($"repaired a stranded dim on 0x{hwnd:X} (alpha {alpha} → 255) before showing it");
         return true;
@@ -474,6 +477,21 @@ internal static class WindowDimmer
         // now in neither. Hand it back visible. RepairIfStranded is narrow by construction
         // (per-pixel layering and alpha > 8 are refused), so an app's own fade survives.
         RepairIfStranded(hwnd);
+    }
+
+    /// <summary>Set by the orchestrator: true while this window has an active flight or
+    /// landing that owns its dim. The global exception handler uses it to restore only
+    /// ORPHANED dims instead of tearing every running animation down.</summary>
+    public static volatile Func<IntPtr, bool>? ActiveProbe;
+
+    public static void RestoreOrphansAsync()
+    {
+        foreach (var hwnd in Dimmed.Keys)
+        {
+            var probe = ActiveProbe;
+            if (probe != null && probe(hwnd)) continue;
+            RestoreAsync(hwnd);
+        }
     }
 
     /// <summary>Drop entries for windows that no longer exist (in-memory + persist only).</summary>
@@ -541,6 +559,18 @@ internal static class WindowDimmer
             return false;
         }
 
+        // The owner may still be inside CreateWindowEx, where a synchronous style write
+        // blocks for hundreds of ms (measured 1000ms on an explorer helper) and stalls
+        // every window queued behind it. Probe with a 20ms WM_NULL first; if the owner
+        // does not answer, skip this attempt and let the caller's backoff retry.
+        if (NativeMethods.SendMessageTimeoutW(hwnd, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero,
+                NativeMethods.SMTO_NORMAL | NativeMethods.SMTO_ABORTIFHUNG, 20, out _) == IntPtr.Zero)
+        {
+            if (RefuseLogged.TryAdd(hwnd, 0))
+                Log.Debug($"dim skipped 0x{hwnd:X}: owner did not answer WM_NULL within 20ms");
+            return false;
+        }
+
         var (pid, cls) = Fingerprint(hwnd);
         var ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
         var alreadyLayered = (ex & NativeMethods.WS_EX_LAYERED) != 0;
@@ -575,10 +605,18 @@ internal static class WindowDimmer
             saved.SavedFlags = flags;
             saved.Writing = true;   // set BEFORE the entry becomes readable
             Dimmed[hwnd] = saved;
-            if (!EnqueuePersist(sync: true)) // WAL: durable before the first borrow-mode write
+            if (!EnqueuePersist(sync: true, hwnd)) // WAL: durable before the first borrow-mode write
             {
                 Dimmed.TryRemove(hwnd, out _);
                 return false;   // no recovery record ⇒ do not touch the window
+            }
+            if (!allowVisible && NativeMethods.IsWindowVisible(hwnd) && !MotionOrchestrator.IsCloaked(hwnd))
+            {
+                // The window became visible between the pre-check and the write: never
+                // write alpha 0 on an on-screen window. Hand the ledger back untouched.
+                Dimmed.TryRemove(hwnd, out _);
+                EnqueuePersist();
+                return false;
             }
             if (!NativeMethods.SetLayeredWindowAttributes(hwnd, 0, DimAlpha, NativeMethods.LWA_ALPHA))
             {
@@ -597,7 +635,7 @@ internal static class WindowDimmer
         saved.Writing = true;
         Dimmed[hwnd] = saved;
         var ledgerAt = Environment.TickCount64;
-        if (!EnqueuePersist(sync: true)) // WAL: durable before the style write
+        if (!EnqueuePersist(sync: true, hwnd)) // WAL: durable before the style write
         {
             Dimmed.TryRemove(hwnd, out _);
             return false;   // no recovery record ⇒ do not touch the window
@@ -610,8 +648,8 @@ internal static class WindowDimmer
         // Where does a lane's time actually go? The retry budget is set by this answer:
         // if the WAL write dominates, the fix is batching; if SetWindowLong does, only
         // fewer attempts help. Guessing produced two wrong tunings already.
-        if (Log.Verbose && ledgerMs + styleMs >= 60)
-            Log.Debug($"dim slow 0x{hwnd:X}: ledger={ledgerMs}ms setWindowLong={styleMs}ms");
+        if (ledgerMs + styleMs >= 100)
+            Log.Info($"dim slow 0x{hwnd:X} [{cls}]: ledger={ledgerMs}ms setWindowLong={styleMs}ms");
         var now = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
         if ((now & NativeMethods.WS_EX_LAYERED) == 0)
         {
@@ -623,6 +661,18 @@ internal static class WindowDimmer
             return false; // refused (UIPI etc.)
         }
 
+        // The visibility check is not atomic with SetWindowLongPtr (30-390ms measured on
+        // a busy cold start): the window can become visible INSIDE the style write. Check
+        // again before writing alpha 0 and undo ONLY the layered bit, never alpha.
+        if (!allowVisible && NativeMethods.IsWindowVisible(hwnd) && !MotionOrchestrator.IsCloaked(hwnd))
+        {
+            Log.Debug($"dim 0x{hwnd:X}: became visible during the style write — layered bit removed, alpha never written");
+            NativeMethods.SetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE, ex);
+            Dimmed.TryRemove(hwnd, out _);
+            EnqueuePersist();
+            Interlocked.Increment(ref _visibleUndone);
+            return false;
+        }
         if (!NativeMethods.SetLayeredWindowAttributes(hwnd, 0, DimAlpha, NativeMethods.LWA_ALPHA))
         {
             Log.Debug($"dim refused 0x{hwnd:X}: alpha rejected (err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()})");
@@ -947,11 +997,16 @@ internal static class WindowDimmer
     /// safety is unchanged: a write either lands complete or not at all, and a stale
     /// ledger is re-applied harmlessly.
     /// </summary>
-    private static readonly Queue<string> PendingWrites = new();
+    private static readonly Queue<(long Seq, string Json)> PendingWrites = new();
     private static Thread? _writer;
     private static int _pendingCount;
+    private static readonly object WriteGate = new();
+    private static long _snapshotSeq;
+    private static long _lastWrittenSeq;
+    private static long _ledgerFailures;
+    public static long LedgerFailures => Interlocked.Read(ref _ledgerFailures);
 
-    private static bool EnqueuePersist(bool sync = false)
+    private static bool EnqueuePersist(bool sync = false, IntPtr hwnd = default)
     {
         string json;
         lock (PendingWrites)
@@ -983,18 +1038,31 @@ internal static class WindowDimmer
                 return false;
             }
 
+            var seq = ++_snapshotSeq;
             if (sync)
             {
                 // true write-ahead: the ledger is on disk BEFORE the cross-process
-                // style write runs — an async enqueue here left a hard-kill window
-                // where the dim had landed but no recovery could know about it
-                return WriteLedger(json);
+                // style write runs. Serialised by sequence: an older snapshot already
+                // dequeued by the writer thread must never overwrite this newer one.
+                lock (WriteGate)
+                {
+                    if (seq < _lastWrittenSeq) return true;
+                    var ok = WriteLedger(json, hwnd);
+                    if (ok) _lastWrittenSeq = seq;
+                    return ok;
+                }
             }
             if (_writer == null && !StartWriterLocked())
             {
-                return WriteLedger(json); // no thread available — synchronous fallback
+                lock (WriteGate)
+                {
+                    if (seq < _lastWrittenSeq) return true;
+                    var ok = WriteLedger(json, hwnd);
+                    if (ok) _lastWrittenSeq = seq;
+                    return ok;
+                }
             }
-            PendingWrites.Enqueue(json);
+            PendingWrites.Enqueue((seq, json));
             _pendingCount++;
             Monitor.Pulse(PendingWrites);
             return true;
@@ -1019,13 +1087,20 @@ internal static class WindowDimmer
     {
         while (true)
         {
+            long seq;
             string json;
             lock (PendingWrites)
             {
                 while (PendingWrites.Count == 0) Monitor.Wait(PendingWrites);
-                json = PendingWrites.Dequeue();
+                (seq, json) = PendingWrites.Dequeue();
             }
-            WriteLedger(json);
+            lock (WriteGate)
+            {
+                if (seq >= _lastWrittenSeq)
+                {
+                    if (WriteLedger(json, default)) _lastWrittenSeq = seq;
+                }
+            }
             lock (PendingWrites)
             {
                 _pendingCount--;
@@ -1055,7 +1130,7 @@ internal static class WindowDimmer
     /// times (2026-11-02 11:29, 11:53 ×2, 11:55) — those dims were written anyway. This
     /// is not a theoretical hole.
     /// </summary>
-    private static bool WriteLedger(string json)
+    private static bool WriteLedger(string json, IntPtr hwnd)
     {
         try
         {
@@ -1069,7 +1144,10 @@ internal static class WindowDimmer
         }
         catch (Exception ex)
         {
-            Log.Error($"dim ledger write failed: {ex.Message} — refusing to dim without a recovery record");
+            Interlocked.Increment(ref _ledgerFailures);
+            var cls = hwnd != IntPtr.Zero ? NativeMethods.GetClassName(hwnd) : "?";
+            Log.Error($"dim ledger write failed (hwnd=0x{hwnd:X} class={cls} attempts={AtomicFile.WriteAttempts} "
+                      + $"err={ex.Message}) — refusing to dim without a recovery record");
             return false;
         }
     }
@@ -1088,9 +1166,14 @@ internal static class WindowDimmer
     /// </summary>
     public static void RecoverFromDisk()
     {
-        if (!AtomicFile.TryReadAllText(StatePath, out var json))
+        if (!File.Exists(StatePath))
         {
             Log.Info("dim recovery: no leftover state from a previous run");
+            return;
+        }
+        if (!AtomicFile.TryReadAllText(StatePath, out var json))
+        {
+            Log.Error("dim recovery: ledger file exists but could not be read — leaving it for manual inspection");
             return;
         }
 

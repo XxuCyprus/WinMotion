@@ -65,22 +65,7 @@ internal sealed class WindowRecord
     public long AnimId;
     public long AnimStartedMs;
 
-    /// <summary>
-    /// When the last taskbar press on this window happened (TickCount64, 0 = never).
-    ///
-    /// The animation has a BUDGET: press → window usable = takeoff (~70ms) + flight +
-    /// the app's own map time (measured 107-183ms on Electron) + the 48ms freeze = the
-    /// hand-over. If the hand-over is longer than the interval the user is clicking at,
-    /// the next press lands inside it and cannot be answered — measured at a 500ms
-    /// cadence: 20 of 100 presses produced no state change while the setting said the
-    /// flight should be 363ms. So the flight duration is derived from this interval.
-    /// </summary>
-    public long LastGestureMs;
 
-    /// <summary>Press-to-press interval of the gesture being handled (0 = no previous one).
-    /// Captured at PRESS, because the restore starts at RELEASE and the press→release hold
-    /// is 60ms — measuring the gap at takeoff would report that hold, not the cadence.</summary>
-    public long GestureGapMs;
 
     public AnimSpec? OpenSpec;  // live-tracked while the open animation flies
     public bool EverAnimated;
@@ -189,4 +174,65 @@ internal sealed class WindowRecord
         get { lock (_iconRectGate) return _lastTaskbarIconRect; }
         set { lock (_iconRectGate) _lastTaskbarIconRect = value; }
     }
+
+    // ---- toggle state machine (watcher-owned; the hook reads only the routing snapshot) ----
+
+    /// <summary>Bumped by every accepted owned click and every external state change.
+    /// Delayed continuations capture it and no-op when it moved.</summary>
+    public long Epoch;
+
+    /// <summary>Number of owned clicks consumed for this window (parity accounting).</summary>
+    public long ClickCount;
+
+    /// <summary>The user's last intended visibility. Flipped exactly once per owned click.</summary>
+    public DesiredState Desired;
+
+    /// <summary>Monotonic self-request sequence: written just before we issue our own
+    /// SW_MINIMIZE / SW_RESTORE. The newest request decides whether an arriving
+    /// MINIMIZESTART/MINIMIZEEND is our confirmation or an external state change, even
+    /// when the event is delayed past several clicks (Epoch equality failed there).</summary>
+    public long SelfMinimizeReq;
+    public long SelfRestoreReq;
+
+    /// <summary>Token of the current landing/raise chain; an older landing or raise
+    /// continuation must exit instead of fighting a newer one.</summary>
+    public long RaiseGen;
+
+    /// <summary>Launch evidence bound at CREATE (never the live press at SHOW).</summary>
+    public LaunchIntent? BoundLaunch;
+    public long LaunchPressSeq;
+    public bool LaunchLinked;
+    public IntPtr LaunchFgAtPress;
+
+    /// <summary>Pre-show dim chain: pending across retries and backoff gaps.</summary>
+    public readonly DimChain DimChain = new();
+    public bool PrimeAtCreate;
+
+    /// <summary>TickCount64 of the last time this window was foreground (group candidate).</summary>
+    public long LastForegroundMs;
+
+    /// <summary>Landing ownership: generation, copy and release action are addressable so
+    /// a new click can reverse the hand-over instead of merely dropping it.</summary>
+    public int LandingGen;
+    public IntPtr LandingThumb;
+    public AnimSpec? LandingSpec;
+    public Action? LandingRelease;
+
+    /// <summary>The app itself hid this window (not our minimize). A landing must never
+    /// show it back.</summary>
+    public bool HiddenByApp;
+
+    // Claim captured when the current gesture/flight started.
+    public IntPtr ClaimFgAtStart;
+    public long ClaimGestureAtStart;
+    public bool ClaimStartedByUser;
+    public long ClaimStartMs;
+    /// <summary>The anchor this gesture's press may legitimately land on: the taskbar
+    /// button rect, desktop item rect, or the launch point (double-click tolerance).
+    /// A press inside this anchor is "on target", never "moved on".</summary>
+    public DRect ClaimAnchorRect;
+    public DPoint ClaimAnchorPoint;
+    public long ClaimAnchorTick;
+    public long ClaimPressSeq;
+    public bool ClaimOnTarget;
 }

@@ -178,6 +178,14 @@ internal sealed class AnimSpec
     /// collapses keep the copy solid while shrinking and only fade near the end.
     /// </summary>
     public double FadeOutStartFraction = 1.0;
+
+    /// <summary>When the frozen cover may be removed at the latest (open landing): set
+    /// from the moment RestoreAsync COMPLETED plus 1–2 composition periods.</summary>
+    public long CoverUntilMs;
+
+    /// <summary>Landing ownership token: a landing continuation checks this against
+    /// WindowRecord.LandingGen so a newer click that reversed the hand-over wins.</summary>
+    public int LandingGen;
 }
 
 /// <summary>
@@ -615,14 +623,19 @@ internal sealed class AnimationEngine : IDisposable
             }
             var now = _clock.Elapsed.TotalMilliseconds;
             var delta = now - _pacerLastMs;
-            // reject idle gaps (the delta then spans the whole time since the last
-            // animation ended) and clamp stall samples so a busy GPU can push the
-            // estimate to at most 2×: a poisoned period widens the takeover budget,
-            // which is exactly when flashes sneak in
+            // Only sample the compositor cadence while a flight is active. The pacer
+            // runs for the life of the process, and an idle-loop estimate ratcheted the
+            // period (slow idle ticks pull it off the real refresh rate), which in turn
+            // moved the freeze/frame budgets for no reason.
             if (delta is > 1.0 and < 100.0)
             {
-                var sample = Math.Min(delta, CompositionPeriodMs * 2.0);
-                CompositionPeriodMs = CompositionPeriodMs * 0.9 + sample * 0.1;
+                bool active;
+                lock (_gate) active = _active.Count > 0;
+                if (active)
+                {
+                    var sample = Math.Min(delta, CompositionPeriodMs * 2.0);
+                    CompositionPeriodMs = CompositionPeriodMs * 0.9 + sample * 0.1;
+                }
             }
             _pacerLastMs = now;
             _pacerTick.Set();
@@ -783,15 +796,20 @@ internal sealed class AnimationEngine : IDisposable
                         rect = DRect.Lerp(spec.From, target, e);
                     }
 
-                    // spatial curve drives position; the fade envelope drives opacity
+                    // Opacity rides the same eased progress as geometry (C1 continuous
+                    // with position and speed, including across a reversal). The old
+                    // hard-coded "hold to 72%, then linear fade" was a second motion model
+                    // that disagreed with the chosen curve and caused a visible step when a
+                    // minimise was interrupted late.
                     double opacity;
-                    if (spec.FadeOutStartFraction < 1.0)
+                    if (spec.FadeOutStartFraction < 1.0 && spec.EndOpacity != spec.StartOpacity)
                     {
-                        var hold = Math.Clamp(spec.FadeOutStartFraction, 0.0, 0.95);
-                        opacity = p <= hold
-                            ? spec.StartOpacity
-                            : spec.StartOpacity + (spec.EndOpacity - spec.StartOpacity)
-                                * ((p - hold) / (1.0 - hold));
+                        // Segmented fade: hold StartOpacity until the fraction, then fade
+                        // linearly to EndOpacity. Previously this field was declared and
+                        // never read, so the comment about "last 10%" was not true.
+                        var hold = Math.Clamp(spec.FadeOutStartFraction, 0.0, 1.0);
+                        var f = hold <= 0 ? 1.0 : Math.Clamp((p - hold) / Math.Max(1e-6, 1.0 - hold), 0.0, 1.0);
+                        opacity = spec.StartOpacity + (spec.EndOpacity - spec.StartOpacity) * f;
                     }
                     else
                     {

@@ -1,4 +1,4 @@
-using System.Drawing.Drawing2D;
+﻿using System.Drawing.Drawing2D;
 
 namespace WinMotion;
 
@@ -18,6 +18,24 @@ internal sealed class TrayHost : ApplicationContext
 
         _orchestrator = new MotionOrchestrator(_settings);
         _orchestrator.Start();
+        _orchestrator.Faulted += msg =>
+        {
+            try
+            {
+                var form = Application.OpenForms.Count > 0 ? Application.OpenForms[0] : null;
+                form?.BeginInvoke(() =>
+                {
+                    try
+                    {
+                        _tray!.ShowBalloonTip(5000, "WinMotion 事件监听已停止",
+                            $"窗口动画暂时不可用：{msg}。日志在 %LOCALAPPDATA%\\WinMotion。",
+                            ToolTipIcon.Warning);
+                    }
+                    catch { /* tray gone */ }
+                });
+            }
+            catch { /* tray not created yet */ }
+        };
 
         _trayIcon = CreateIcon(out _trayIconHandle);
         _tray = new NotifyIcon
@@ -50,6 +68,15 @@ internal sealed class TrayHost : ApplicationContext
             Log.Verbose = !Log.Verbose;
             miVerbose.Checked = Log.Verbose;
         };
+        var miDiagnostics = new ToolStripMenuItem("导出诊断摘要", null, (_, _) =>
+        {
+            var path = _orchestrator.ExportDiagnostics();
+            try
+            {
+                _tray.ShowBalloonTip(4000, "诊断摘要已导出", path, ToolTipIcon.Info);
+            }
+            catch { /* tray gone */ }
+        });
         var miAutostart = new ToolStripMenuItem("开机自启") { Checked = Autostart.IsEnabled() };
         miAutostart.Click += (_, _) =>
         {
@@ -83,6 +110,7 @@ internal sealed class TrayHost : ApplicationContext
             miSettings,
             miShortcut,
             miVerbose,
+            miDiagnostics,
             miAutostart,
             new ToolStripSeparator(),
             miExit,

@@ -86,6 +86,11 @@ internal static partial class NativeMethods
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
 
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    public const uint GW_OWNER = 4;
+
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+
     public const uint GA_ROOT = 2;
     public const uint GA_PARENT = 1;
     public static readonly IntPtr HWND_MESSAGE = new(-3);
@@ -222,6 +227,7 @@ internal static partial class NativeMethods
     public static readonly IntPtr ReplayMarker = new(0x574D4D31);
 
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    public const uint MOUSEEVENTF_LEFTUP = 0x0004;
 
     /// <summary>Synthesise a left press at the current cursor position. Used to hand a
     /// gesture back to the shell: once a low-level hook has swallowed a button-down, the
@@ -275,7 +281,11 @@ internal static partial class NativeMethods
 
     // ---------- Monitors ----------
 
-    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr MonitorFromRect(ref RECT lprc, uint dwFlags);
 
     [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
@@ -304,6 +314,19 @@ internal static partial class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeoutMs, out IntPtr result);
+
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
+    public const uint SMTO_NORMAL = 0x0000;
+
+    [DllImport("user32.dll")]
+    public static extern void SwitchToThisWindow(IntPtr hwnd, bool altTab);
+
+    public const uint GW_HWNDPREV = 3;
+    public const uint GW_HWNDNEXT = 2;
 
     public static readonly IntPtr HWND_TOPMOST = new(-1);
     public static readonly IntPtr HWND_TOP = IntPtr.Zero;
@@ -575,8 +598,46 @@ internal static partial class NativeMethods
     [DllImport("kernel32.dll")]
     public static extern bool QueryUnbiasedInterruptTime(out ulong unbiasedTime);
 
-    [DllImport("dbghelp.dll")]
+    [DllImport("dbghelp.dll", SetLastError = true)]
     public static extern bool MiniDumpWriteDump(
         IntPtr hProcess, uint processId, IntPtr hFile, uint dumpType,
         IntPtr exceptionParam, IntPtr userStreamParam, IntPtr callbackParam);
+
+    // ---------- IPropertyStore (window AUMID) ----------
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct PROPERTYKEY
+    {
+        public Guid FormatId;
+        public uint PropertyId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROPVARIANT
+    {
+        public ushort VarType;
+        public ushort Reserved1;
+        public ushort Reserved2;
+        public ushort Reserved3;
+        public IntPtr Value1;
+        public IntPtr Value2;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT value);
+        [PreserveSig] int Commit();
+    }
+
+    [DllImport("shell32.dll")]
+    public static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+
+    [DllImport("ole32.dll")]
+    public static extern int PropVariantClear(ref PROPVARIANT pvar);
 }

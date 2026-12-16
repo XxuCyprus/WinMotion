@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 
 namespace WinMotion;
 
@@ -35,6 +35,9 @@ internal static class WindowFilter
                                                           // measured) — pure log noise
         "EdgeUiInputWndClass",                    // shell input-UI hosts (touch keyboard/IME)
         "EdgeUiInputTopWndClass",
+        "URL Moniker Notification Window",        // explorer plumbing — CreateWindowEx storms on every folder open
+        "WinUI_urlmonMessageWindow",              // explorer WinUI plumbing
+        "ShellHandwritingWorkerWindowClass",      // explorer ink helper
 
         // Screen-capture surfaces (Win+Shift+S and the standalone snipping tool). The
         // press path has its own guard, but the DIM does not: these windows are created
@@ -80,6 +83,13 @@ internal static class WindowFilter
 
         if ((style & NativeMethods.WS_CHILD) != 0) return false;
         if ((exStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0) return false;
+        if (IsExplorerHelper(hwnd)) return false;
+        // Chromium/Electron helper windows are created like real windows but have no
+        // taskbar identity and only consume dim lanes / ledger entries.
+        var cls = WindowHelpers.GetClassName(hwnd);
+        if (cls.Contains("Crashpad", StringComparison.OrdinalIgnoreCase)
+            || cls.Contains("SessionEndWatcher", StringComparison.OrdinalIgnoreCase)
+            || cls.Contains("Chrome_WidgetWin_0", StringComparison.OrdinalIgnoreCase)) return false;
         if ((style & NativeMethods.WS_CAPTION) != 0) return true;
         if ((exStyle & NativeMethods.WS_EX_APPWINDOW) != 0) return true;
         // Frameless app windows (kiosk-style, some launchers): thick-framed, non-popup.
@@ -88,6 +98,39 @@ internal static class WindowFilter
     }
 
     public static bool IsIgnoredClass(IntPtr hwnd) => IsIgnoredClassName(WindowHelpers.GetClassName(hwnd));
+
+    /// <summary>Explorer hosts dozens of plumbing windows; only real folder windows may
+    /// take part in dimming/animation. Without this, one folder open created 15 helper
+    /// windows and 32 refused dims in a single burst.</summary>
+    public static bool IsExplorerHelper(IntPtr hwnd)
+    {
+        var cls = WindowHelpers.GetClassName(hwnd);
+        if (cls is "CabinetWClass" or "ExploreWClass") return false;
+        var proc = WindowHelpers.GetProcessName(hwnd);
+        return proc.Equals("explorer", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Is this create a "prime" app window that deserves the full retry budget?
+    /// Tool/helper/popup windows get one low-priority attempt only.
+    /// </summary>
+    public static bool IsPrimeCreate(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return false;
+        if (IsIgnoredClass(hwnd)) return false;
+        var style = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_STYLE);
+        var ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
+        if ((ex & NativeMethods.WS_EX_TOOLWINDOW) != 0) return false;
+        if ((ex & NativeMethods.WS_EX_NOACTIVATE) != 0) return false;
+        if (NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) != IntPtr.Zero) return false;
+        if (IsExplorerHelper(hwnd)) return false;
+        var cls = WindowHelpers.GetClassName(hwnd);
+        if (cls.Contains("Crashpad", StringComparison.OrdinalIgnoreCase)
+            || cls.Contains("SessionEndWatcher", StringComparison.OrdinalIgnoreCase)) return false;
+        return (style & NativeMethods.WS_CAPTION) != 0
+               || (ex & NativeMethods.WS_EX_APPWINDOW) != 0
+               || ((style & NativeMethods.WS_THICKFRAME) != 0 && (style & NativeMethods.WS_POPUP) == 0);
+    }
 
     /// <summary>
     /// Shell surfaces we must never touch. Split out from the handle overload so the rule
@@ -171,6 +214,37 @@ internal static class WindowHelpers
     /// placement reports the restore-state rectangle, which is smaller than what the user
     /// saw. It is still a far better origin than "give up".
     /// </summary>
+    /// <summary>
+    /// Pure restore-rect decision. When a window was MAXIMIZED before being minimized,
+    /// GetWindowPlacement reports showCmd = SW_SHOWMINIMIZED and flag
+    /// WPF_RESTORETOMAXIMIZED (0x2) — the old check for showCmd == SW_SHOWMAXIMIZED was
+    /// never true for an iconic window, so every "maximize → minimize → restore" flew
+    /// the copy to the old normal rectangle and snapped at hand-over.
+    /// </summary>
+    public static DRect ResolveRestoreRect(int showCmd, int flags, NativeMethods.RECT normal,
+        NativeMethods.RECT work, NativeMethods.RECT monitor)
+    {
+        const int SW_SHOWMAXIMIZED = 3;
+        const int WPF_RESTORETOMAXIMIZED = 0x2;
+        var d = DRect.From(normal);
+        var normalValid = d.IsValid && d.W >= 60 && d.H >= 40 && d.X > -20000 && d.Y > -20000;
+        var workRect = DRect.From(work);
+        var fullRect = DRect.From(monitor);
+        var maximized = (flags & WPF_RESTORETOMAXIMIZED) != 0 || showCmd == SW_SHOWMAXIMIZED;
+
+        // Fullscreen-before-minimize: a borderless normal rectangle that covers the
+        // monitor. Judged from the placement data, because IsFullscreen on an iconic
+        // window reads the -32000 sentinel and always answered false.
+        var fullscreen = normalValid && !maximized
+                         && d.X <= fullRect.X && d.Y <= fullRect.Y
+                         && d.Right >= fullRect.Right && d.Bottom >= fullRect.Bottom;
+
+        if (maximized && workRect.IsOnScreen) return workRect;
+        if (fullscreen && fullRect.IsOnScreen) return fullRect;
+        if (!normalValid) return default;
+        return d;
+    }
+
     public static DRect GetRestoreRect(IntPtr hwnd)
     {
         try
@@ -180,11 +254,31 @@ internal static class WindowHelpers
                 length = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.WINDOWPLACEMENT>(),
             };
             if (!NativeMethods.GetWindowPlacement(hwnd, ref p)) return default;
+            // Monitor from the NORMAL rectangle, not from the window: an iconic window's
+            // monitor lookup follows the -32000 icon position on some setups.
             var r = p.rcNormalPosition;
-            var d = DRect.From(r);
-            if (!d.IsValid || d.W < 60 || d.H < 40) return default;
-            if (d.X < -20000 || d.Y < -20000) return default;
-            return d;
+            var mon = NativeMethods.MonitorFromRect(ref r, NativeMethods.MONITOR_DEFAULTTONEAREST);
+            var mi = new NativeMethods.MONITORINFO
+            {
+                cbSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>(),
+            };
+            if (mon == IntPtr.Zero || !NativeMethods.GetMonitorInfoW(mon, ref mi)) return default;
+            // A fullscreen borderless window has no caption; a normal window's style is
+            // checked so a maximized normal app is never mistaken for fullscreen.
+            var style = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_STYLE);
+            var normal = p.rcNormalPosition;
+            var candidate = ResolveRestoreRect(p.showCmd, p.flags, normal, mi.rcWork, mi.rcMonitor);
+            if ((style & NativeMethods.WS_CAPTION) == 0
+                && (p.flags & 0x2) == 0 && p.showCmd != 3)
+            {
+                var monitor = DRect.From(mi.rcMonitor);
+                var d = DRect.From(normal);
+                if (monitor.IsOnScreen && d.IsValid
+                    && d.X <= monitor.X && d.Y <= monitor.Y
+                    && d.Right >= monitor.Right && d.Bottom >= monitor.Bottom)
+                    return monitor;
+            }
+            return candidate;
         }
         catch { return default; }
     }
@@ -199,18 +293,60 @@ internal static class WindowHelpers
     /// the previous owner's AUMID — that would pair a taskbar button with an unrelated
     /// window, which is the one failure mode worse than having no animation at all.</summary>
     private static readonly ConcurrentDictionary<(uint Pid, long Created), string> AppIds = new();
+    private static readonly ConcurrentDictionary<IntPtr, (string Id, long AtMs)> WindowAppIds = new();
 
     /// <summary>
-    /// The process's AUMID, or "" when it has none (most plain Win32 apps do — the shell
-    /// then falls back to the exe path). Cached per pid: it costs an OpenProcess and two
-    /// calls, and the answer never changes for the life of the process.
-    ///
-    /// This is the identity the taskbar button exposes as
-    /// "Appid: Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"; matching on it is exact,
-    /// language-independent, and works for packaged apps whose visible name has nothing
-    /// to do with their exe.
+    /// Window AUMID from the window's own property store. Packaged apps hosted by
+    /// ApplicationFrameHost (Settings, Photos, Calculator) carry their own AUMID on the
+    /// frame window — reading the PROCESS AUMID returned ApplicationFrameHost's, which
+    /// never matched the button's "Appid: ...!..." identity.
     /// </summary>
+    private static string LookupWindowAppId(IntPtr hwnd)
+    {
+        try
+        {
+            var iid = typeof(NativeMethods.IPropertyStore).GUID;
+            if (NativeMethods.SHGetPropertyStoreForWindow(hwnd, ref iid, out var store) != 0
+                || store == null) return string.Empty;
+            try
+            {
+                var key = new NativeMethods.PROPERTYKEY
+                {
+                    FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+                    PropertyId = 5, // PKEY_AppUserModel_ID
+                };
+                if (store.GetValue(ref key, out var pv) != 0) return string.Empty;
+                try
+                {
+                    if (pv.VarType != 31 /* VT_LPWSTR */ || pv.Value1 == IntPtr.Zero) return string.Empty;
+                    return System.Runtime.InteropServices.Marshal.PtrToStringUni(pv.Value1) ?? string.Empty;
+                }
+                finally
+                {
+                    NativeMethods.PropVariantClear(ref pv);
+                }
+            }
+            finally
+            {
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(store);
+            }
+        }
+        catch { return string.Empty; }
+    }
+
     public static string GetAppUserModelId(IntPtr hwnd)
+    {
+        var now = Environment.TickCount64;
+        if (WindowAppIds.TryGetValue(hwnd, out var cached) && now - cached.AtMs < 30_000)
+            return cached.Id;
+        var winId = LookupWindowAppId(hwnd);
+        if (winId.Length == 0) winId = GetProcessAppUserModelId(hwnd);
+        if (WindowAppIds.Count > 1024) WindowAppIds.Clear();
+        WindowAppIds[hwnd] = (winId, now);
+        return winId;
+    }
+
+    private static string GetProcessAppUserModelId(IntPtr hwnd)
     {
         var pid = GetProcessId(hwnd);
         if (pid == 0) return string.Empty;
@@ -245,18 +381,59 @@ internal static class WindowHelpers
         }
     }
 
-    private static readonly ConcurrentDictionary<uint, string> ProcessNames = new();
+    private static readonly ConcurrentDictionary<(uint Pid, long Created), string> ExePaths = new();
 
-    public static string GetProcessName(IntPtr hwnd)
+    /// <summary>Full executable path of the window's process (cached per pid+creation).</summary>
+    public static string GetExePath(IntPtr hwnd)
     {
         var pid = GetProcessId(hwnd);
         if (pid == 0) return string.Empty;
-        if (ProcessNames.Count > 512) ProcessNames.Clear(); // pids recycle; keep it bounded
-        return ProcessNames.GetOrAdd(pid, static id =>
+        var h = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return string.Empty;
+        try
+        {
+            var created = NativeMethods.GetProcessTimes(h, out var c, out _, out _, out _) ? c : 0L;
+            if (ExePaths.Count > 512) ExePaths.Clear();
+            return ExePaths.GetOrAdd((pid, created), _ =>
+            {
+                try
+                {
+                    var sb = new System.Text.StringBuilder(1024);
+                    uint len = (uint)sb.Capacity;
+                    return NativeMethods.QueryFullProcessImageNameW(h, 0, sb, ref len) ? sb.ToString() : string.Empty;
+                }
+                catch { return string.Empty; }
+            });
+        }
+        finally { NativeMethods.CloseHandle(h); }
+    }
+
+    private static readonly ConcurrentDictionary<(uint Pid, long Created), string> ProcessNames = new();
+
+    private static (uint Pid, long Created) ProcessKey(IntPtr hwnd)
+    {
+        var pid = GetProcessId(hwnd);
+        if (pid == 0) return (0, 0);
+        var h = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return (pid, 0);
+        try
+        {
+            var created = NativeMethods.GetProcessTimes(h, out var c, out _, out _, out _) ? c : 0L;
+            return (pid, created);
+        }
+        finally { NativeMethods.CloseHandle(h); }
+    }
+
+    public static string GetProcessName(IntPtr hwnd)
+    {
+        var key = ProcessKey(hwnd);
+        if (key.Pid == 0) return string.Empty;
+        if (ProcessNames.Count > 512) ProcessNames.Clear();
+        return ProcessNames.GetOrAdd(key, static k =>
         {
             try
             {
-                using var p = System.Diagnostics.Process.GetProcessById((int)id);
+                using var p = System.Diagnostics.Process.GetProcessById((int)k.Pid);
                 return p.ProcessName;
             }
             catch
@@ -266,25 +443,23 @@ internal static class WindowHelpers
         });
     }
 
-    private static readonly ConcurrentDictionary<uint, string> DisplayNames = new();
+    private static readonly ConcurrentDictionary<(uint Pid, long Created), string> DisplayNames = new();
 
     /// <summary>
     /// The name the taskbar labels this app with ("微信", "WPS Office"), taken from the
-    /// executable's FileDescription. Matching the taskbar button against the PROCESS
-    /// name never worked for apps whose binary is English while their button is Chinese
-    /// (WeChat.exe → "微信"), which is how a window ended up minimising to a different
-    /// app's icon. Empty when the executable cannot be inspected.
+    /// executable's FileDescription. Keyed by (pid, creation time) — keyed by pid alone a
+    /// recycled pid inherited the previous owner's display name.
     /// </summary>
     public static string GetAppDisplayName(IntPtr hwnd)
     {
-        var pid = GetProcessId(hwnd);
-        if (pid == 0) return string.Empty;
+        var key = ProcessKey(hwnd);
+        if (key.Pid == 0) return string.Empty;
         if (DisplayNames.Count > 512) DisplayNames.Clear();
-        return DisplayNames.GetOrAdd(pid, static id =>
+        return DisplayNames.GetOrAdd(key, static k =>
         {
             try
             {
-                using var p = System.Diagnostics.Process.GetProcessById((int)id);
+                using var p = System.Diagnostics.Process.GetProcessById((int)k.Pid);
                 var path = p.MainModule?.FileName;
                 if (string.IsNullOrEmpty(path)) return p.ProcessName;
                 var desc = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileDescription;

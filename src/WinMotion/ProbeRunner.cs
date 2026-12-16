@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace WinMotion;
@@ -33,7 +33,7 @@ internal static class ProbeRunner
         {
             host = new OverlayHost();
             _ = host.Handle;
-            host.ShowForFlight();
+            host.ShowForFlight(IntPtr.Zero, true);
 
             var source = MakeTestWindow("WinMotion-Probe-Source", out var sourceRect);
             var vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
@@ -272,6 +272,11 @@ internal static class ProbeRunner
         lines.Add("taskbar buttons:");
         lines.AddRange(TaskbarLocator.DumpButtons());
 
+        // Build the real snapshot first, then read its pairing — this dump is how the
+        // pairing the hook actually uses is checked against the desktop.
+        TaskbarLocator.RefreshSnapshot();
+        var snap = TaskbarLocator.SnapshotWithAt(out var snapAt);
+        lines.Add($"snapshot: {snap.Length} button(s), paired={snap.Count(b => b.Hwnd != IntPtr.Zero)}, at={snapAt}");
         lines.Add("windows:");
         NativeMethods.EnumWindows((h, _) =>
         {
@@ -283,13 +288,29 @@ internal static class ProbeRunner
                 if (title.Length == 0) return true;
                 var process = WindowHelpers.GetProcessName(h);
                 var display = WindowHelpers.GetAppDisplayName(h);
-                var ok = TaskbarLocator.TryGetIconForWindow(h, out var icon);
-                lines.Add($"  0x{h.ToInt64():X} [{process} | '{display}' | '{title}'] → "
-                          + (ok ? $"({icon.X:F0},{icon.Y:F0} {icon.W:F0}x{icon.H:F0})" : "UNKNOWN"));
+                var appId = WindowHelpers.GetAppUserModelId(h);
+                var exe = WindowHelpers.GetExePath(h);
+                var matched = default(TaskbarLocator.Button);
+                var found = false;
+                foreach (var b in snap)
+                {
+                    if (b.Hwnd != h || !b.Rect.IsValid) continue;
+                    matched = b;
+                    found = true;
+                    break;
+                }
+                var rect = matched.Rect;
+                var ok = found || TaskbarLocator.TryGetIconForWindow(h, out rect);
+                lines.Add($"  0x{h.ToInt64():X} [{process} | '{display}' | '{title}' | appid='{appId}' | exe='{exe}'] → "
+                          + (ok ? $"({rect.X:F0},{rect.Y:F0} {rect.W:F0}x{rect.H:F0}) button='{matched.Name}' snap={snapAt}" : "UNKNOWN"));
                 if (!ok)
                 {
                     var uia = TaskbarLocator.TryGetByUiaPublic(h, out var u);
-                    lines.Add($"      UIA walk: {(uia ? $"({u.X:F0},{u.Y:F0} {u.W:F0}x{u.H:F0})" : "no match")}");
+                    var why = process.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase) ? "helper (TextInputHost)"
+                        : process.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) ? "UWP frame host"
+                        : WindowFilter.IsIgnoredClass(h) ? "ignored class"
+                        : "no button pair";
+                    lines.Add($"      reason: {why}; UIA walk: {(uia ? $"({u.X:F0},{u.Y:F0} {u.W:F0}x{u.H:F0})" : "no match")}");
                 }
             }
             catch { }

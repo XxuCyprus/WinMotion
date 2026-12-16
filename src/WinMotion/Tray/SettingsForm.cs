@@ -161,8 +161,8 @@ internal sealed class SettingsForm : Form
         {
             new()
             {
-                Label = "动画时长", Hint = "越短越干脆、越长越稳；0.28–0.40 秒最接近 macOS。",
-                Min = 80, Max = 900,
+                Label = "动画时长", Hint = "越短越干脆、越长越稳；0.28–0.40 秒最接近 macOS。范围 0.15–0.90 秒。",
+                Min = 150, Max = 900,
                 Get = () => _durOpen,
                 Set = v => { _durOpen = v; Touched(); _settings.OpenDurationMs = v; },
                 Fmt = () => Sec(_durOpen),
@@ -186,14 +186,13 @@ internal sealed class SettingsForm : Form
             },
             new()
             {
-                Label = "最小化 / 还原时长", Hint = "只在 WinMotion 模式下生效；官方模式下由系统决定。最短 0.15 秒——更短的行程会被交接开销吞掉。",
+                Label = "最小化 / 还原时长", Hint = "只在 WinMotion 模式下生效；官方模式下由系统决定。最小化与还原共用这一时长，范围 0.15–0.90 秒。",
                 Min = 150, Max = 900,
                 Get = () => _durMin,
                 Set = v =>
                 {
                     _durMin = v; Touched();
                     _settings.MinimizeDurationMs = v;
-                    _settings.RestoreDurationMs = v;
                 },
                 Fmt = () => Sec(_durMin),
                 Disabled = () => _minMode == 0,
@@ -1508,8 +1507,8 @@ internal sealed class SettingsForm : Form
         _loading = true;
         try
         {
-            _durOpen = Math.Clamp(_settings.OpenDurationMs, 80, 900);
-            _durMin = Math.Clamp(_settings.MinimizeDurationMs, 80, 900);
+            _durOpen = Math.Clamp(_settings.OpenDurationMs, 150, 900);
+            _durMin = Math.Clamp(_settings.MinimizeDurationMs, 150, 900);
             _overshoot = Math.Clamp((int)Math.Round(_settings.Overshoot * 100), 0, 35);
             _opacity = Math.Clamp((int)Math.Round(_settings.StartOpacity * 100), 30, 100);
             _curve = Math.Max(0, Array.FindIndex(AppSettings.CurveOptions, c => c.Value == _settings.OpenCurve));

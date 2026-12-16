@@ -139,10 +139,12 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         Application.ThreadException += (_, e) =>
         {
-            Log.Error($"UI thread exception: {e.Exception.Message}");
-            WindowDimmer.RestoreAllAsync();
-            WindowDimmer.FlushPendingTransitionsAsync();
-            WindowDimmer.FlushWrites(800);
+            // Isolate the failure: only dims that NO flight/landing owns are orphans.
+            // Restoring everything (and flushing transition lifts synchronously) used
+            // to tear down every unrelated open animation from one bad callback.
+            Log.Error($"UI thread exception: {e.Exception}");
+            try { WindowDimmer.RestoreOrphansAsync(); } catch { }
+            _ = Task.Run(() => { try { WindowDimmer.FlushWrites(800); } catch { } });
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
