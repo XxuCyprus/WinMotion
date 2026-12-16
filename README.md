@@ -117,7 +117,7 @@ WinMotion/
 │   │   ├── Settings/                 # 配置、自启、快捷方式、原生动画开关
 │   │   ├── Tray/                     # 托盘宿主与设置页
 │   │   ├── ProbeRunner.cs            # --probe / --measure 诊断命令
-│   │   └── SelfTest.cs               # 259 项纯断言自检
+│   │   └── SelfTest.cs               # 260 项纯断言自检
 │   └── WinMotionDemo/                # 「体验动画」启动的演示进程
 ├── tools/
 │   ├── ClickProbe/                   # 真实点击序列的压测工具
@@ -134,7 +134,7 @@ WinMotion/
 ### 直接下载（推荐）
 
 前往 [Releases](https://github.com/XxuCyprus/WinMotion/releases/latest) 下载
-`WinMotion-0.9.52-win-x64.zip`（64.6 MB）。**包内自带 .NET 运行时，不需要安装 SDK 或任何依赖。**
+`WinMotion-0.9.53-win-x64.zip`（64.6 MB）。**包内自带 .NET 运行时，不需要安装 SDK 或任何依赖。**
 
 1. 解压到任意目录（避免需要管理员权限才能写入的路径）
 2. 双击 `WinMotion.exe`，程序驻留系统托盘
