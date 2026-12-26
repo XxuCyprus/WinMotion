@@ -25,7 +25,7 @@
 - **打断动画** — 打开到一半再点图标，副本从当前位置直接反向收回；收起途中再点，从当前位置反向长回来
 - **其余过渡** — 最大化、向下还原、贴边分屏、关闭，交给 Windows 官方动画
 
-动画参数可调：内置 **macOS 风格**（平滑收敛）与 **iOS 风格**（二阶阻尼弹簧，按物理峰值过冲回弹），时长、曲线、起始大小、回弹强度都能调。
+动画参数可调：内置 **macOS 风格**（默认 480ms，临界阻尼弹簧）与 **iOS 风格**（480ms，二阶阻尼弹簧，回弹 8%），时长、曲线、回弹强度都能调。
 
 <p align="center">
   <img src="assets/settings.png" width="920" alt="设置页：预设、曲线、时长与手感微调，右侧实时预览与当前生效参数">
@@ -39,7 +39,7 @@
 
 副本是实时 DWM 缩略图，而窗口被取消最小化后的头几十毫秒自身没有有效帧（实测 WPS：`ShowWindow` 后 5ms 画面转白 20ms，再白 10ms）。实时缩略图会把这几十毫秒如实转播，表现为还原后闪一下。
 
-处理方式：交接前先把副本所占的屏幕区域抓成位图，绘制在覆盖层自身；随后在副本**背后**恢复窗口的 alpha、移除临时样式、解除过渡抑制，封面按窗口类别固定保持（普通 Win32 100ms，Chromium/Electron/WinUI/UWP 240ms，绝对上限 280ms），并确认窗口非 iconic、可见且与封面矩形对齐（≤1px）后才撤图；未就绪则保留封面并交给落地救援。位图与副本逐像素一致，所以那次切换在视觉上不存在。
+处理方式：飞行结束后把副本所占的屏幕区域抓成位图，绘制在覆盖层自身；截图与预遮罩快照统一走 DXGI Desktop Duplication 持续帧源（按需把区域拷入暂存纹理再读回，不打断 DWM；帧源不可用时回退旧的 BitBlt 方式）。随后在副本**背后**恢复窗口的 alpha、移除临时样式、解除过渡抑制，封面按窗口类别固定保持（普通 Win32 48ms，Chromium/Electron/WinUI/UWP 64ms，无标题窗口 96ms，绝对上限 280ms），并确认窗口非 iconic、可见且与封面矩形对齐（≤1px）后才撤图；未就绪则保留封面并交给落地救援。冻结失败会重试并以同步抓图表兜底，仍失败则保持副本/封面不撤、不提前激活目标（激活发生在撤封、注销副本与结束飞行之后）。位图与副本逐像素一致，所以那次切换在视觉上不存在。
 
 <p align="center">
   <img src="assets/handover.png" width="920" alt="两段式交接时序：恢复动作全部发生在副本背后">
@@ -93,7 +93,7 @@
 | 语言 | C#（.NET 10） |
 | UI | WinForms + GDI+ 自绘（设置页为单画布） |
 | 合成 | DWM 缩略图（`DwmRegisterThumbnail`）、分层窗口、`DwmFlush` 帧同步 |
-| 元素定位 | UI Automation（任务栏按钮、桌面图标） |
+| 元素定位 | UI Automation（任务栏按钮）+ MSAA（桌面图标命中/矩形/名称；MSAA 不可用时回退原生 ListView 消息，会临时读写 explorer.exe 的有界缓冲） |
 | 系统接口 | Win32（user32 / dwmapi / shcore），P/Invoke |
 | 依赖 | 无第三方库，仅 BCL |
 
@@ -110,14 +110,15 @@ WinMotion/
 │   │   │   ├── WindowDimmer.cs       # 跨进程压暗与恢复，带身份指纹账本
 │   │   │   ├── AnimationEngine.cs    # 弹簧曲线、统一时长、帧驱动
 │   │   │   ├── OverlayHost.cs        # 飞行副本所在的覆盖层窗口
-│   │   │   ├── TaskbarLocator.cs     # 任务栏按钮 / 桌面图标的 UIA 定位
+│   │   │   ├── DesktopFrameSource.cs # DXGI Desktop Duplication 帧源与 BitBlt 回退
+│   │   │   ├── TaskbarLocator.cs     # 任务栏按钮 UIA 定位 / 桌面图标定位（MSAA 优先、原生消息回退）
 │   │   │   ├── SplashCard.cs         # 冷启动首帧的启动卡片
 │   │   │   └── Guardian.cs           # 卡死检测与自救
 │   │   ├── Native/NativeMethods.cs   # 全部 P/Invoke 声明集中于此
 │   │   ├── Settings/                 # 配置、自启、快捷方式、原生动画开关
 │   │   ├── Tray/                     # 托盘宿主与设置页
 │   │   ├── ProbeRunner.cs            # --probe / --measure 诊断命令
-│   │   └── SelfTest.cs               # 260 项纯断言自检
+│   │   └── SelfTest.cs               # 330 项纯断言自检
 │   └── WinMotionDemo/                # 「体验动画」启动的演示进程
 ├── tools/
 │   ├── ClickProbe/                   # 真实点击序列的压测工具
@@ -134,7 +135,7 @@ WinMotion/
 ### 直接下载（推荐）
 
 前往 [Releases](https://github.com/XxuCyprus/WinMotion/releases/latest) 下载
-`WinMotion-0.9.53-win-x64.zip`（64.9 MB）。**包内自带 .NET 运行时，不需要安装 SDK 或任何依赖。**
+`WinMotion-0.9.56-win-x64.zip`（65.0 MB）。**包内自带 .NET 运行时，不需要安装 SDK 或任何依赖。**
 
 1. 解压到任意目录（避免需要管理员权限才能写入的路径）
 2. 双击 `WinMotion.exe`，程序驻留系统托盘
@@ -199,12 +200,12 @@ powershell -File scripts/verify.ps1
 
 - 任务栏身份优先按 AUMID / 可执行路径精确匹配，名称只做同值匹配；分组按钮（「N 个运行窗口」）在全部最小化且能从最近前台成员确定目标时接管，否则交回系统（保留缩略图预览）；固定但未运行的按钮不做身份绑定
 - 本地化显示名与二进制名不同的应用通过 AUMID / 可执行路径匹配；两者都拿不到时交回系统原生行为
-- Electron / Chromium 应用还原时首帧有延迟：封面按窗口类别固定保持（普通 Win32 100ms，Chromium/Electron/WinUI/UWP 240ms，上限 280ms），并确认窗口非 iconic、可见且与封面矩形对齐后才撤图；未就绪则保留封面并交给救援。**说明**：当前版本不再用屏幕采样做"首帧检测"（旧采样采到的是封面自身），Windows.Graphics.Capture + D3D11 帧比较尚未实现
+- Electron / Chromium 应用还原时首帧有延迟：封面按窗口类别固定保持（普通 Win32 48ms，Chromium/Electron/WinUI/UWP 64ms，无标题窗口 96ms，上限 280ms），并确认窗口非 iconic、可见且与封面矩形对齐后才撤图；未就绪则保留封面并交给救援。**说明**：当前版本不再用屏幕采样做"首帧检测"（旧采样采到的是封面自身），Windows.Graphics.Capture + D3D11 帧比较尚未实现；截图与定格使用 DXGI Desktop Duplication，失效时回退 BitBlt
 - 纯键盘最小化（Win+D、脚本触发）仍通过 MINIMIZESTART 捕获，无法事先预停放时首帧可能晚一个合成周期
 
 **其他**
 
-- 并发飞行共用同一个飞行覆盖层：每次飞行与落地按目标摆放在对应 z 序带，但两个窗口同时飞行时无法保持各自独立的层序（逐飞行独立层尚未实现）
+- 飞行覆盖层分为单个置顶热层宿主（启动两段自检确认可见且置顶，每次获取热层都重新校验，飞行中连续失败会把副本迁移到另一个可用宿主并继续当前帧，承载最小化/还原与用户发起的打开）、静止层（普通层，承载无用户意图的后台打开）与独立预停放层；每次飞行绑定自己的层，结束时只停放该层。多个置顶副本可共用同一热层宿主，热层不再挂隐藏属主窗口
 - 无障碍支持不完整：读屏与全键盘操作尚未覆盖全部控件
 - 不实现关闭动画：窗口销毁快于跨进程事件送达（`EVENT_OBJECT_DESTROY` 到达时句柄已失效），仅剩的可行方案是内容滞后的快照或进程注入，两者都不采用
 

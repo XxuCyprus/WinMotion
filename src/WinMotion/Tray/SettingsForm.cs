@@ -81,7 +81,7 @@ internal sealed class SettingsForm : Form
     private bool _card;
 
     private int _tab;                    // 0 open, 1 minimize, 2 general
-    private int _durOpen = 340, _durMin = 320, _overshoot, _opacity = 100;
+    private int _durOpen = 480, _durMin = 320, _overshoot, _opacity = 100;
     private int _curve;
     private int _minMode, _fallback;
 
@@ -106,7 +106,7 @@ internal sealed class SettingsForm : Form
     private int _openQuickLabelY, _openCurveLabelY, _openDividerY, _openFeelLabelY;
     private Rectangle _graph, _strip, _replayBtn;
     private Rectangle _segMin, _segFallback;
-    private Rectangle _rowAuto, _rowCard, _btnAuto, _btnCard;
+    private Rectangle _rowEnabled, _btnEnabled, _rowAuto, _rowCard, _btnAuto, _btnCard;
     private Rectangle _resetBtn, _resetRow;
     private int _genFallbackLabelY, _genDividerY;
     private Rectangle _btnPlay, _btnClose;
@@ -126,7 +126,7 @@ internal sealed class SettingsForm : Form
 
     private readonly List<SliderDef> _sliders;
 
-    public SettingsForm(AppSettings settings, MotionOrchestrator orchestrator, Point origin)
+    public SettingsForm(AppSettings settings, MotionOrchestrator orchestrator, Point origin, int initialTab = -1)
     {
         _settings = settings;
         _orchestrator = orchestrator;
@@ -161,7 +161,7 @@ internal sealed class SettingsForm : Form
         {
             new()
             {
-                Label = "动画时长", Hint = "越短越干脆、越长越稳；0.28–0.40 秒最接近 macOS。范围 0.15–0.90 秒。",
+                Label = "动画时长", Hint = "越短越干脆、越长越稳；默认 0.48 秒，与 macOS 预设一致。范围 0.15–0.90 秒。",
                 Min = 150, Max = 900,
                 Get = () => _durOpen,
                 Set = v => { _durOpen = v; Touched(); _settings.OpenDurationMs = v; },
@@ -169,7 +169,7 @@ internal sealed class SettingsForm : Form
             },
             new()
             {
-                Label = "回弹强度", Hint = "只有「弹簧回弹 / 轻微过冲」使用它；其他曲线下不生效。",
+                Label = "回弹强度", Hint = "只有「弹簧」和「轻微过冲」使用它；弹簧在 0% 时为临界阻尼，大于 0% 才出现回弹。",
                 Min = 0, Max = 35,
                 Get = () => _overshoot,
                 Set = v => { _overshoot = v; Touched(); _settings.Overshoot = v / 100.0; },
@@ -178,7 +178,7 @@ internal sealed class SettingsForm : Form
             },
             new()
             {
-                Label = "飞行不透明度", Hint = "飞行途中窗口的透明度；100% 最实，越低越像一层幽灵。",
+                Label = "飞行不透明度", Hint = "副本离开图标时的不透明度，飞行中变为 100%。",
                 Min = 30, Max = 100,
                 Get = () => _opacity,
                 Set = v => { _opacity = v; Touched(); _settings.StartOpacity = v / 100.0; },
@@ -216,17 +216,20 @@ internal sealed class SettingsForm : Form
 
         LoadFromSettings();
 
-        // Diagnostic deep link: `--settings --settings-tab=1` opens the minimize page.
-        // Used by the screenshot loop that verifies every tab still lays out at 100%,
-        // 150% and 200% DPI; also handy when talking a user through one page.
-        foreach (var a in Environment.GetCommandLineArgs())
-        {
-            const string flag = "--settings-tab=";
-            if (!a.StartsWith(flag, StringComparison.OrdinalIgnoreCase)) continue;
-            if (int.TryParse(a[flag.Length..], out var t) && t is >= 0 and <= 2) _tab = t;
-        }
+        // Deep link tab: `--settings --settings-tab=1` is resolved by Program/TrayHost
+        // (including for an ALREADY-RUNNING instance) and passed in here — the running
+        // process's own command line says nothing about a later request.
+        if (initialTab is >= 0 and <= 2) _tab = initialTab;
 
         Relayout();
+    }
+
+    /// <summary>Switches the visible page (0 open / 1 minimize / 2 general) and resets
+    /// the scroll position. Safe to call on an already-open, already-visible form.</summary>
+    public void SelectTab(int tab)
+    {
+        if (tab is < 0 or > 2) return;
+        SetTab(tab);
     }
 
     /// <summary>
@@ -293,8 +296,18 @@ internal sealed class SettingsForm : Form
     {
         _save.Stop();
         _settings.Save();
-        try { Autostart.SetEnabled(_autoRun); } catch { }
         base.OnFormClosing(e);
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        // Autostart is external OS state: the tray menu or Task Manager may have changed
+        // it while the page sat open, and the animation toggle can have been flipped from
+        // the tray too. Always repaint on activation — Invalidate() is cheap and removes
+        // any chance of the page showing a stale toggle.
+        _autoRun = Autostart.IsEnabled();
+        Invalidate();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -409,7 +422,7 @@ internal sealed class SettingsForm : Form
         _openDesc = Rectangle.Empty;
         _graph = _strip = _replayBtn = Rectangle.Empty;
         _segMin = _segFallback = Rectangle.Empty;
-        _rowAuto = _rowCard = _btnAuto = _btnCard = Rectangle.Empty;
+        _rowEnabled = _btnEnabled = _rowAuto = _rowCard = _btnAuto = _btnCard = Rectangle.Empty;
         _resetBtn = _resetRow = Rectangle.Empty;
         foreach (var s in _sliders) { s.Row = Rectangle.Empty; s.Track = Rectangle.Empty; }
 
@@ -560,7 +573,7 @@ internal sealed class SettingsForm : Form
         var cw = Math.Min(w, Si(860));
         var bodyW = cw - Si(CardPad * 2);
         var h = Si(CardPad) + Si(30) + Si(22) + Si(8)
-                + Si(50) + Si(8) + Si(50) + Si(16)
+                + Si(50) + Si(8) + Si(50) + Si(8) + Si(50) + Si(16)
                 + Si(18) + Si(4) + Si(44) + Si(18)
                 + Si(1) + Si(18) + Si(50) + Si(CardPad);
         var aboutH = Si(CardPad) + Si(30) + Si(24) + Si(18) + Si(CardPad);
@@ -574,6 +587,12 @@ internal sealed class SettingsForm : Form
         var bodyX = _cardGen.X + Si(CardPad);
         var cy = _cardGen.Y + Si(CardPad) + Si(30) + Si(22) + Si(8);
 
+        // The enable switch lives here as well as in the tray menu. The tray menu was
+        // previously the only way to turn animation back on, and its own comment claimed
+        // both switches were on this page.
+        _rowEnabled = new Rectangle(bodyX, cy, bodyW, Si(50));
+        _btnEnabled = new Rectangle(bodyX + bodyW - Si(50), cy + Si(10), Si(50), Si(28));
+        cy += Si(50) + Si(8);
         _rowAuto = new Rectangle(bodyX, cy, bodyW, Si(50));
         _btnAuto = new Rectangle(bodyX + bodyW - Si(50), cy + Si(10), Si(50), Si(28));
         cy += Si(50) + Si(8);
@@ -735,8 +754,8 @@ internal sealed class SettingsForm : Form
 
         Txt(g, "快捷预设 · 只写入动画参数，其他设置一律不动", 11.6, Ui.InkMuted,
             new Rectangle(_cardOpen.X + Si(CardPad), _openQuickLabelY, _cardOpen.Width - Si(CardPad * 2), Si(18)));
-        PaintQuickButton(g, _quickMac, "macOS", "340 ms · 平滑减速");
-        PaintQuickButton(g, _quickIos, "iOS", "480 ms · 弹簧回弹 · 回弹 8%");
+        PaintQuickButton(g, _quickMac, "macOS（默认）", "480 ms · 弹簧（临界阻尼）");
+        PaintQuickButton(g, _quickIos, "iOS", "480 ms · 弹簧 · 回弹 8%");
 
         Txt(g, "曲线", 11.6, Ui.InkMuted, new Rectangle(_cardOpen.X + Si(CardPad), _openCurveLabelY, Si(200), Si(18)));
         for (var i = 0; i < _chips.Length && i < AppSettings.CurveOptions.Length; i++)
@@ -809,21 +828,17 @@ internal sealed class SettingsForm : Form
 
     private double CurveAt(double p)
     {
-        // mirrors the engine: the fade-in holds the copy ON its launch rect, then the
-        // easing drives the travel. A preview that ignored this would promise motion the
-        // real animation does not deliver.
-        const double fade = 0.06;
-        var travel = p <= fade ? 0.0 : (p - fade) / (1 - fade);
+        // mirrors the engine: open flights use FadeInFraction=0, so the easing drives
+        // the travel from p=0. (The old 6% local fade made the preview sit still while
+        // the real copy had already moved.)
+        var travel = Math.Clamp(p, 0, 1);
         return Easing.Evaluate(_settings.OpenCurveKind, Math.Clamp(travel, 0, 1), Math.Clamp(_overshoot / 100.0, 0, 0.35));
     }
 
     private double OpacityAt(double p)
     {
         var st = _opacity / 100.0;
-        const double hold = 0.90;
-        const double fade = 0.06;
-        var o = p <= hold ? st : st + (1 - st) * ((p - hold) / (1 - hold));
-        if (p < fade) o *= p / fade;
+        var o = st + (1 - st) * CurveAt(p);
         return Math.Clamp(o, 0, 1);
     }
 
@@ -1021,7 +1036,7 @@ internal sealed class SettingsForm : Form
             _cardMin.Width - Si(CardPad * 2), Si(44));
         Txt(g,
             _minMode == 1
-                ? "窗口会收回它自己的任务栏图标：收起时从当前位置反向缩小，途中再点一次会立刻反向长回来。\n图标位置实时读取，你把图标拖到哪儿，它就回到哪儿。"
+                ? "窗口会收回它自己的任务栏图标：与还原互为倒放，几何、曲线与不透明度完全镜像；途中再点一次立刻反向。\n图标位置实时读取，你把图标拖到哪儿，它就回到哪儿。"
                 : "打开动画由 WinMotion 接管，最小化 / 还原保持 Windows 的手感。喜欢系统行为就选这个。",
             11.6, Ui.InkMuted, note, TextFormatFlags.Left | TextFormatFlags.Top | TF | TextFormatFlags.WordBreak);
     }
@@ -1071,6 +1086,7 @@ internal sealed class SettingsForm : Form
     private void PaintGeneralCard(Graphics g)
     {
         Card(g, _cardGen, "常规", "这些开关按一下立即生效，不需要确认。");
+        PaintToggleRow(g, _rowEnabled, "启用动画", "总开关：关闭后恢复系统原生行为；也可在托盘菜单切换。", _settings.Enabled);
         PaintToggleRow(g, _rowAuto, "开机自动运行", "登录 Windows 后自动启动 WinMotion。", _autoRun);
         PaintToggleRow(g, _rowCard, "冷启动占位卡", "大型应用启动慢时，先在点击处亮出一张小卡片，避免长时间没有任何反馈。", _card);
 
@@ -1082,7 +1098,7 @@ internal sealed class SettingsForm : Form
             g.DrawLine(line, _cardGen.X + Si(CardPad), _genDividerY, _cardGen.Right - Si(CardPad), _genDividerY);
 
         Txt(g, "恢复全部默认设置", 13.4, Ui.Ink, new Rectangle(_resetRow.X, _resetRow.Y, _resetRow.Width - Si(120), Si(22)));
-        Txt(g, "动画回到出厂值（就是 macOS 预设那一套），最小化模式、回退方式与两个开关也一并还原",
+        Txt(g, "动画回到出厂值并还原回退/占位卡（不动最小化模式、自启与启用）",
             11.2, Ui.InkMuted,
             new Rectangle(_resetRow.X, _resetRow.Y + Si(23), _resetRow.Width - Si(120), Si(18)), TLE);
 
@@ -1266,7 +1282,11 @@ internal sealed class SettingsForm : Form
         if (_dragSlider >= 0)
         {
             var d = _sliders[_dragSlider];
-            if (d.Disabled?.Invoke() != true) d.Set(Math.Clamp(d.Get() + Math.Sign(e.Delta) * 5, d.Min, d.Max));
+            if (d.Disabled?.Invoke() != true)
+            {
+                d.Set(Math.Clamp(d.Get() + Math.Sign(e.Delta) * 5, d.Min, d.Max));
+                ScheduleSave();
+            }
         }
         else
         {
@@ -1323,10 +1343,23 @@ internal sealed class SettingsForm : Form
 
     private void ClickGeneralTab(Point p)
     {
+        if (_btnEnabled.Contains(p) || _rowEnabled.Contains(p))
+        {
+            _orchestrator.SetEnabled(!_settings.Enabled);
+            _settings.Save();
+            Invalidate();
+            return;
+        }
         if (_btnAuto.Contains(p) || _rowAuto.Contains(p))
         {
-            _autoRun = !_autoRun;
-            try { Autostart.SetEnabled(_autoRun); } catch { }
+            var want = !Autostart.IsEnabled();
+            if (!Autostart.TrySetEnabled(want, out var why))
+            {
+                _autoRun = Autostart.IsEnabled();
+                MessageBox.Show(this, $"无法修改开机自启：{why}", "WinMotion",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else _autoRun = want;
             Invalidate();
             return;
         }
@@ -1403,6 +1436,9 @@ internal sealed class SettingsForm : Form
         base.OnDpiChanged(e);
         lock (_fonts) { foreach (var f in _fonts.Values) f.Dispose(); _fonts.Clear(); }
         Font = Fp(14.0);
+        // The old MinimumSize (high-DPI monitor) can be larger than the new target client
+        // size; WinForms clamps SetBoundsCore to it and never shrinks back on its own.
+        MinimumSize = Size.Empty;
         SizeWindowToFitScreen();
         Relayout();
         Invalidate();
@@ -1416,6 +1452,8 @@ internal sealed class SettingsForm : Form
             _play.Stop(); _play.Dispose();
             _demoTick?.Stop(); _demoTick?.Dispose();
             lock (_fonts) { foreach (var f in _fonts.Values) f.Dispose(); _fonts.Clear(); }
+            _graphArea?.Dispose();
+            _graphArea = null;
         }
         base.Dispose(disposing);
     }
@@ -1436,13 +1474,12 @@ internal sealed class SettingsForm : Form
     private void SelectCurve(int i)
     {
         if (i < 0 || i >= AppSettings.CurveOptions.Length) return;
+        var same = i == _curve;
         _curve = i;
         _settings.OpenCurve = AppSettings.CurveOptions[i].Value;
-        // picking a bounce curve with 0 bounce is how "曲线调了没效果" happened: seed one
-        var seeded = AppSettings.SeedOvershoot(_settings.OpenCurveKind, _settings.Overshoot);
-        if (seeded > _settings.Overshoot) _settings.Overshoot = seeded;
-        _overshoot = Math.Clamp((int)Math.Round(_settings.Overshoot * 100), 0, 35);
-        Touched();
+        // Selecting a curve never seeds Overshoot: Spring at 0% is the critically damped
+        // macOS motion, and a user who wants bounce sets the slider explicitly.
+        if (!same) Touched();
         ScheduleSave();
         Replay();
         Invalidate();
@@ -1465,10 +1502,9 @@ internal sealed class SettingsForm : Form
     private void ResetAllWithConfirm()
     {
         var ok = MessageBox.Show(this,
-            "动画参数会回到出厂值 —— 与点「macOS」预设得到的数值完全相同。\n\n" +
-            "不同的是，这个按钮还会把预设不管的三项一起还原：最小化模式、\n" +
-            "无来源窗口的回退方式、冷启动占位卡开关。\n\n" +
-            "不会影响：开机自启、「是否启用」。",
+            "动画参数会回到出厂值 —— 与点「macOS（默认）」预设得到的数值完全相同。\n\n" +
+            "这个按钮还会把预设不管的两项一起还原：无来源窗口的回退方式、冷启动占位卡开关。\n\n" +
+            "不会影响：最小化模式、开机自启、「是否启用」。",
             "恢复全部默认设置", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         if (ok != DialogResult.Yes) return;
 
@@ -1511,7 +1547,8 @@ internal sealed class SettingsForm : Form
             _durMin = Math.Clamp(_settings.MinimizeDurationMs, 150, 900);
             _overshoot = Math.Clamp((int)Math.Round(_settings.Overshoot * 100), 0, 35);
             _opacity = Math.Clamp((int)Math.Round(_settings.StartOpacity * 100), 30, 100);
-            _curve = Math.Max(0, Array.FindIndex(AppSettings.CurveOptions, c => c.Value == _settings.OpenCurve));
+            _curve = Math.Max(0, Array.FindIndex(AppSettings.CurveOptions,
+                c => string.Equals(c.Value, _settings.OpenCurve, StringComparison.OrdinalIgnoreCase)));
             _minMode = _settings.MinimizeRestoreMode == AppSettings.ModeWinmotion ? 1 : 0;
             _fallback = _settings.UnknownOriginFallback == "taskbar" ? 1 : 0;
             _card = _settings.CardEnabled;
@@ -1525,7 +1562,9 @@ internal sealed class SettingsForm : Form
         _settings.Save();
         _orchestrator.Settings = _settings;
         _orchestrator.SetEnabled(_settings.Enabled);
-        try { Autostart.SetEnabled(_autoRun); } catch { }
+        // TestAnimation must not write OS autostart state: playing a demo has nothing to
+        // do with the Run key, and writing the stale _autoRun here could undo a change
+        // made elsewhere while the page was open.
 
         // One demo window at a time — and every click still gets a NEW window.
         //

@@ -1,3 +1,5 @@
+using System.Reflection;
+
 namespace WinMotion;
 
 internal static class Program
@@ -101,9 +103,18 @@ internal static class Program
         if (!isNew)
         {
             // `--settings` on an already-running instance is a request to open the page,
-            // not a second copy of the app. It is also the only way to reach the settings
-            // from a shortcut, since the tray icon may be hidden in the overflow.
-            if (args.Contains("--settings") && Signal(OpenSettingsEventName))
+            // not a second copy of the app. `--settings-tab=N` must reach THAT instance
+            // too: the tab is carried in a tiny shared memory block beside the signal,
+            // because the running process's own argv says nothing about this request.
+            var requestedTab = -1;
+            foreach (var a in args)
+            {
+                const string tabFlag = "--settings-tab=";
+                if (a.StartsWith(tabFlag, StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(a[tabFlag.Length..], out var t) && t is >= 0 and <= 2)
+                    requestedTab = t;
+            }
+            if (args.Contains("--settings") && RequestSettings(requestedTab))
                 return 0;
 
             // being turned away must never be silent: the user double-clicked an exe,
@@ -130,6 +141,7 @@ internal static class Program
         }
 
         Log.Verbose = args.Contains("--verbose");
+        Log.Info($"WinMotion starting version={AppInfo.Version} commit={AppInfo.Commit} dirty={AppInfo.Dirty} exe='{Environment.ProcessPath}'");
         WindowDimmer.RecoverFromDisk();
         // A window left at alpha 0 by a previous session is invisible forever and only an
         // app restart brings it back — release those at start-up. Titled top-level windows
@@ -298,7 +310,7 @@ internal static class Program
     /// settings page on the UI thread. Without this a shortcut to the settings either
     /// started a second copy (which the mutex refuses) or did nothing at all.
     /// </summary>
-    public static void WatchForSettingsRequest(Action open)
+    public static void WatchForSettingsRequest(Action<int> open)
     {
         var ui = SynchronizationContext.Current ?? new SynchronizationContext();
         var thread = new Thread(() =>
@@ -306,12 +318,16 @@ internal static class Program
             try
             {
                 using var ev = new EventWaitHandle(false, EventResetMode.AutoReset, OpenSettingsEventName);
+                using var map = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateOrOpen(SettingsRequestMapName, 4);
+                using var view = map.CreateViewAccessor(0, 4);
                 while (true)
                 {
                     if (!ev.WaitOne()) return;
+                    var tab = -1;
+                    try { tab = view.ReadInt32(0); view.Write(0, -1); } catch { /* default: keep current tab */ }
                     ui.Post(_ =>
                     {
-                        try { open(); } catch (Exception ex) { Log.Error($"open settings failed: {ex.Message}"); }
+                        try { open(tab); } catch (Exception ex) { Log.Error($"open settings failed: {ex.Message}"); }
                     }, null);
                 }
             }
@@ -325,5 +341,43 @@ internal static class Program
             Name = "WinMotion-SettingsWatcher",
         };
         thread.Start();
+    }
+
+    private const string SettingsRequestMapName = @"Local\WinMotion.SettingsRequest";
+
+    /// <summary>Stores the requested settings tab for the running instance, then signals
+    /// it. The writer must use the SAME 4-byte map the watcher creates on startup.</summary>
+    public static bool RequestSettings(int tab)
+    {
+        try
+        {
+            using var map = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateOrOpen(SettingsRequestMapName, 4);
+            using var view = map.CreateViewAccessor(0, 4);
+            view.Write(0, tab);
+            return Signal(OpenSettingsEventName);
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"settings request failed: {ex.Message}");
+            return false;
+        }
+    }
+}
+
+/// <summary>Runtime build identity for logs and diagnostics. The commit suffix comes
+/// from the SDK's informational version when the build had source control info.</summary>
+internal static class AppInfo
+{
+    public static string Version { get; }
+    public static string Commit { get; }
+    public static string Dirty { get; } = "unknown";
+
+    static AppInfo()
+    {
+        var asm = typeof(AppInfo).Assembly;
+        var info = asm.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        Version = string.IsNullOrEmpty(info) ? asm.GetName().Version?.ToString() ?? "unknown" : info.Split('+')[0];
+        var plus = info?.IndexOf('+') ?? -1;
+        Commit = plus >= 0 && plus + 1 < info!.Length ? info[(plus + 1)..] : "unknown";
     }
 }

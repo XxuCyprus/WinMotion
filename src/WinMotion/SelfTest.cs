@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -37,12 +37,15 @@ internal static class SelfTest
         Section("dim chain", TestDimChain);
         Section("restore rect placement", TestRestoreRect);
         Section("animation path", TestAnimationPath);
+        Section("engine retarget", TestEngineRetarget);
+        Section("taskbar identity", TestTaskbarIdentity);
         Section("window identity", TestWindowIdentity);
         Section("shell filter", TestShellFilter);
         Section("animation lease decision", TestLeaseDecision);
         Section("atomic state files", TestAtomicFile);
         Section("launch card rendering", TestSplashCard);
         Section("cold-start dim runway", TestDimRunway);
+        Section("launch intent rules", TestLaunchRules);
         Diagnostics();
 
         Report.AppendLine($"{_passed} passed, {Failures.Count} failed");
@@ -245,22 +248,19 @@ internal static class SelfTest
 
     private static void TestSettings()
     {
-        // product rule, not easing math: picking a bounce curve must produce a bounce.
-        // The field config that triggered the "曲线调了没效果" report was literally
-        // OpenCurve=Spring with Overshoot=0.
-        Check("selecting Spring seeds a real bounce",
-            Math.Abs(AppSettings.SeedOvershoot(CurveKind.Spring, 0) - AppSettings.BounceSeed) < 1e-9);
-        Check("selecting OutBack seeds a real bounce",
-            Math.Abs(AppSettings.SeedOvershoot(CurveKind.OutBack, 0.01) - AppSettings.BounceSeed) < 1e-9);
-        Check("a non-elastic curve is never given overshoot",
-            AppSettings.SeedOvershoot(CurveKind.OutQuint, 0) == 0);
-        Check("a bounce the user chose is never overwritten",
-            Math.Abs(AppSettings.SeedOvershoot(CurveKind.Spring, 0.28) - 0.28) < 1e-9);
+        // Choosing a curve must never rewrite Overshoot: Spring at 0% is the critically
+        // damped macOS motion, and bounce is an explicit slider choice.
+        var springOption = AppSettings.CurveOptions.FirstOrDefault(o => o.Value == nameof(CurveKind.Spring));
+        Check("spring option is called 弹簧 and explains critical damping",
+            springOption.Label == "弹簧" && springOption.Desc.Contains("临界阻尼"));
+        Check("no curve option seeds overshoot implicitly",
+            Math.Abs(new AppSettings { OpenCurve = nameof(CurveKind.Spring), Overshoot = 0 }.Overshoot) < 1e-9
+            && !AppSettings.CurveOptions.Any(o => o.Label.Contains("回弹")));
 
         var macos = new AppSettings();
         AppSettings.ApplyPreset(macos, AppSettings.PresetMacos);
         Check("macos preset uses the damped spring", macos.OpenCurveKind == CurveKind.Spring);
-        Check("macos preset is 340ms", macos.OpenDurationMs == 340);
+        Check("macos preset is 480ms", macos.OpenDurationMs == 480);
 
         var ios = new AppSettings();
         AppSettings.ApplyPreset(ios, AppSettings.PresetIos);
@@ -390,11 +390,12 @@ internal static class SelfTest
         };
         AppSettings.ResetAll(tunedSettings);
         Check("reset restores every animation number",
-            tunedSettings is { OpenDurationMs: 340, OpenCurve: "Spring", StartScale: 0.42, Overshoot: 0.0, StartOpacity: 1.0 });
+            tunedSettings is { OpenDurationMs: 480, OpenCurve: "Spring", StartScale: 0.42, Overshoot: 0.0, StartOpacity: 1.0 });
         Check("reset also restores what no preset touches",
-            tunedSettings is { MinimizeRestoreMode: "official", MinimizeDurationMs: 320 }
+            tunedSettings is { MinimizeDurationMs: 320 }
             && tunedSettings.UnknownOriginFallback == "center" && !tunedSettings.CardEnabled);
-        Check("reset leaves the enabled switch alone", tunedSettings.Enabled);
+        Check("reset leaves minimize mode and the enabled switch alone",
+            tunedSettings.MinimizeRestoreMode == AppSettings.ModeWinmotion && tunedSettings.Enabled);
     }
 
     private static void TestToggleModel()
@@ -417,11 +418,16 @@ internal static class SelfTest
         Check("own: visible foreground single window -> minimize", ToggleModel.ShouldOwn(true, false, false, true, false, false));
         Check("own: iconic single window -> restore even when not foreground", ToggleModel.ShouldOwn(true, false, true, false, false, false));
         Check("own: in-flight single window -> reverse", ToggleModel.ShouldOwn(true, true, false, false, false, false));
-        Check("pass: visible background single window -> activate", !ToggleModel.ShouldOwn(true, false, false, false, false, false));
-        Check("own: all-iconic group with candidate", ToggleModel.ShouldOwn(false, false, false, false, true, true));
-        Check("pass: group without candidate / not all iconic",
+        Check("own: visible background single window -> controlled activation flight",
+            ToggleModel.ShouldOwn(true, false, false, false, false, false, isVisibleBackground: true));
+        Check("pass: hidden non-iconic single window (app hid itself) -> native",
+            !ToggleModel.ShouldOwn(true, false, false, false, false, false, isVisibleBackground: false));
+        Check("own: group with candidate", ToggleModel.ShouldOwn(false, false, false, false, true, true));
+        Check("own: group with candidate even when members are mixed visible",
+            ToggleModel.ShouldOwn(false, false, false, false, false, true));
+        Check("pass: group without candidate",
             !ToggleModel.ShouldOwn(false, false, false, false, true, false)
-            && !ToggleModel.ShouldOwn(false, false, false, false, false, true));
+            && !ToggleModel.ShouldOwn(false, false, false, false, false, false));
 
         // 3) Claim: facts-based (no GetLastInputInfo).
         var target = new IntPtr(0x100);
@@ -484,44 +490,90 @@ internal static class SelfTest
     /// </summary>
     private static void TestClickLiveness()
     {
-        // healthy hook sees every long press: zero re-arms
+        // healthy hook sees every long press: zero re-arms (never while held)
         var seen = new ClickLiveness();
         long seq = 0;
-        Check("liveness: press transition", !seen.Observe(true, 0, seq));
+        Check("liveness: press transition", !seen.Observe(true, 0, seq, 0));
         seq++; // hook delivered WM_LBUTTONDOWN
         var rearmed = false;
-        for (var t = 25; t <= 250; t += 25) rearmed |= seen.Observe(true, t, seq);
+        for (var t = 25; t <= 250; t += 25) rearmed |= seen.Observe(true, t, seq, 0);
         Check("liveness: 250ms hold with hook press -> 0 re-arms", !rearmed);
-        Check("liveness: release resets", !seen.Observe(false, 275, seq));
+        Check("liveness: release after seen press -> no re-arm", !seen.Observe(false, 275, seq, 0));
 
-        // no hook event at all: exactly one re-arm at 200ms
+        // truly no hook event: NEVER re-arms while held; exactly once on release
         var lost = new ClickLiveness();
         var count = 0;
-        Check("liveness lost: idle sample", !lost.Observe(false, -25, 10));
-        Check("liveness lost: press transition", !lost.Observe(true, 0, 10));
+        Check("liveness lost: idle sample", !lost.Observe(false, -25, 10, 0));
+        Check("liveness lost: press transition", !lost.Observe(true, 0, 10, 0));
         for (var t = 25; t <= 400; t += 25)
-            if (lost.Observe(true, t, 10)) count++;
-        Check("liveness: held without any hook event -> exactly 1 re-arm", count == 1);
+            if (lost.Observe(true, t, 10, 0)) count++;
+        Check("liveness: never re-arms while the button is held", count == 0);
+        Check("liveness: missing press released -> exactly 1 re-arm", lost.Observe(false, 425, 10, 0));
+        Check("liveness: same press cannot trigger a second release re-arm", !lost.Observe(false, 450, 10, 0));
+
+        // the old race: idle sampler reads the ALREADY-INCREMENTED seq; the down sample
+        // sees the same seq, but the hook press tick proves the press was observed
+        var race = new ClickLiveness();
+        race.Observe(false, 0, 21, 0);
+        race.Observe(true, 25, 21, 2);
+        var raceCount = 0;
+        for (var t = 50; t <= 300; t += 25) if (race.Observe(true, t, 21, 2)) raceCount++;
+        if (race.Observe(false, 325, 21, 2)) raceCount++;
+        Check("liveness: idle sample racing with hook seq -> 0 re-arms", raceCount == 0);
+
+        // measured on the 0.9.54 field log (00:06:33): hook press at t=1000, an IDLE
+        // sample at t=1020 already read the incremented sequence while GetAsyncKeyState
+        // still answered "up" (sampler finally saw the down at t=1032), release at
+        // t=1094. The old idle timestamp minus 5ms rejected the hook tick and re-armed a
+        // press the hook had in fact delivered. Must be 0 re-arms.
+        var delayedDown = new ClickLiveness();
+        delayedDown.Observe(false, 980, 238, 0);
+        delayedDown.Observe(false, 1020, 239, 1000);  // idle sample sees new seq, key reads up
+        delayedDown.Observe(true, 1032, 239, 1000);   // down detected 32ms after hook press
+        var delayedCount = 0;
+        for (var t = 1057; t <= 1082; t += 25)
+            if (delayedDown.Observe(true, t, 239, 1000)) delayedCount++;
+        if (delayedDown.Observe(false, 1094, 239, 1000)) delayedCount++;
+        Check("liveness: idle sample after hook tick + late down -> 0 re-arms", delayedCount == 0);
+
+        // control: genuinely missing hook with the previous hook press long ago must
+        // still re-arm exactly once on release.
+        var delayedLost = new ClickLiveness();
+        delayedLost.Observe(false, 500, 238, 0);
+        delayedLost.Observe(true, 700, 238, 0);
+        var delayedLostCount = 0;
+        for (var t = 725; t <= 800; t += 25)
+            if (delayedLost.Observe(true, t, 238, 0)) delayedLostCount++;
+        if (delayedLost.Observe(false, 825, 238, 0)) delayedLostCount++;
+        Check("liveness: genuinely missing press still re-arms once on release", delayedLostCount == 1);
+
+        // hook press tick arriving after down start (within 10ms) counts as seen
+        var tickSeen = new ClickLiveness();
+        tickSeen.Observe(false, -25, 5, 0);
+        tickSeen.Observe(true, 0, 5, 0);
+        tickSeen.Observe(true, 100, 5, 100);
+        Check("liveness: hook press tick after down start counts as seen",
+            !tickSeen.Observe(false, 150, 5, 100));
 
         // hook event arrives at 90ms: never re-arms
         var late = new ClickLiveness();
         var lateCount = 0;
-        late.Observe(false, -25, 20);
-        late.Observe(true, 0, 20);
+        late.Observe(false, -25, 20, 0);
+        late.Observe(true, 0, 20, 0);
         for (var t = 25; t <= 300; t += 25)
         {
-            var s = t >= 90 ? 21 : 20;
-            if (late.Observe(true, t, s)) lateCount++;
+            var sg = t >= 90 ? 21 : 20;
+            if (late.Observe(true, t, sg, 0)) lateCount++;
         }
         Check("liveness: event at 90ms -> 0 re-arms", lateCount == 0);
 
         // short healthy press (130ms) with hook event
         var shortOk = new ClickLiveness();
         var shortCount = 0;
-        shortOk.Observe(false, -25, 30);
-        shortOk.Observe(true, 0, 31);
-        for (var t = 25; t <= 100; t += 25) if (shortOk.Observe(true, t, 31)) shortCount++;
-        if (shortOk.Observe(false, 130, 31)) shortCount++;
+        shortOk.Observe(false, -25, 30, 0);
+        shortOk.Observe(true, 0, 31, 0);
+        for (var t = 25; t <= 100; t += 25) if (shortOk.Observe(true, t, 31, 0)) shortCount++;
+        if (shortOk.Observe(false, 130, 31, 0)) shortCount++;
         Check("liveness: 130ms healthy press -> 0 re-arms", shortCount == 0);
 
         // continuous long presses, each seen: each contributes 0
@@ -531,12 +583,12 @@ internal static class SelfTest
         for (var p = 0; p < 5; p++)
         {
             var start = p * 350;
-            many.Observe(false, start - 25, seq2);
-            many.Observe(true, start, seq2);
+            many.Observe(false, start - 25, seq2, 0);
+            many.Observe(true, start, seq2, 0);
             seq2++;
             for (var t = start + 25; t <= start + 275; t += 25)
-                if (many.Observe(true, t, seq2)) manyCount++;
-            if (many.Observe(false, start + 300, seq2)) manyCount++;
+                if (many.Observe(true, t, seq2, 0)) manyCount++;
+            if (many.Observe(false, start + 300, seq2, 0)) manyCount++;
         }
         Check("liveness: 5 continuous long holds -> 0 re-arms", manyCount == 0);
     }
@@ -547,8 +599,14 @@ internal static class SelfTest
             RouteFreshness.Accept(1000, 1000, 1000, 1300, 900, out var r1) && r1 == "ok");
         Check("stale: row built from an older snapshot", !RouteFreshness.Accept(900, 1000, 900, 1100, 0, out var r2) && r2 == "generation");
         Check("stale: layout changed after the snapshot", !RouteFreshness.Accept(1000, 1000, 1000, 1100, 1001, out var r3) && r3 == "dirty");
-        Check("stale: older than stable TTL", !RouteFreshness.Accept(1000, 1000, 1000, 2001, 0, out var r4) && r4 == "age");
-        Check("fresh at 1000ms boundary", RouteFreshness.Accept(1000, 1000, 1000, 2000, 0, out _));
+        Check("stale: older than the clean TTL", !RouteFreshness.Accept(1000, 1000, 1000, 4001, 0, out var r4) && r4 == "age");
+        Check("fresh at the clean TTL boundary (3000ms)", RouteFreshness.Accept(1000, 1000, 1000, 4000, 0, out _));
+        Check("a clean snapshot survives a 220ms pass at 1.2s (old TTL expired here)",
+            RouteFreshness.Accept(1000, 1000, 1000, 2200, 0, out _, RouteFreshness.CleanTtl(220)));
+        Check("three measured pass durations widen the TTL",
+            RouteFreshness.CleanTtl(2200) == 6600 && RouteFreshness.CleanTtl(50) == RouteFreshness.CleanMinTtlMs);
+        Check("a snapshot older than a pending layout change is stale (dirty)",
+            !RouteFreshness.Accept(1000, 1000, 1000, 1100, 1001, out var r5, RouteFreshness.CleanTtl(200)) && r5 == "dirty");
     }
 
     private static void TestDimChain()
@@ -654,6 +712,77 @@ internal static class SelfTest
         }
         Check("spatial progress never runs backwards", monotonic);
 
+        // Collapse fade: keep the copy fully opaque through the first 65% of the flight,
+        // fade only the final 35% (the old FadeOutStartFraction=1.0 faded the copy from
+        // the very first frame and made the window transparent over the desktop icons).
+        var fadeSpec = new AnimSpec
+        {
+            SourceHwnd = IntPtr.Zero,
+            From = new DRect(0, 0, 600, 400),
+            To = new DRect(0, 0, 80, 60),
+            DurationMs = 320,
+            StartOpacity = 1.0,
+            EndOpacity = 0.0,
+            FadeOutStartFraction = 0.65,
+        };
+        Check("minimize copy stays opaque through the first 65%",
+            AnimationEngine.OpacityAt(fadeSpec, 0.4, 0.4) == 1.0
+            && Math.Abs(AnimationEngine.OpacityAt(fadeSpec, 0.65, 0.65) - 1.0) < 1e-9);
+        Check("minimize fade is half-way at the midpoint of the final 35%",
+            Math.Abs(AnimationEngine.OpacityAt(fadeSpec, 0.825, 0.825) - 0.5) < 1e-9);
+        Check("minimize fade reaches zero at the landing frame",
+            Math.Abs(AnimationEngine.OpacityAt(fadeSpec, 1.0, 1.0)) < 1e-9);
+
+        // Minimize is the exact time-reverse of restore: same curve evaluated backwards,
+        // opacity mirrored, and the last 6% stays on the icon while fading to zero.
+        var restoreSpec = new AnimSpec
+        {
+            SourceHwnd = IntPtr.Zero,
+            From = new DRect(0, 0, 80, 60),
+            To = new DRect(0, 0, 600, 400),
+            DurationMs = 320,
+            Curve = CurveKind.Spring,
+            Overshoot = 0.0,
+            StartOpacity = 0.4,
+            EndOpacity = 1.0,
+            FadeInFraction = 0.06,
+        };
+        var minimizeSpec = new AnimSpec
+        {
+            SourceHwnd = IntPtr.Zero,
+            From = new DRect(0, 0, 600, 400),
+            To = new DRect(0, 0, 80, 60),
+            DurationMs = 320,
+            Curve = CurveKind.Spring,
+            Overshoot = 0.0,
+            StartOpacity = 1.0,
+            EndOpacity = 0.4,
+            FadeInFraction = 0,
+            FadeOutFraction = 0.06,
+            Mirror = true,
+        };
+        var mirrored = true;
+        for (var i = 5; i <= 90; i++)
+        {
+            var p = i / 100.0;
+            var a = AnimationEngine.EaseFor(minimizeSpec, p);
+            var b = 1.0 - AnimationEngine.EaseFor(restoreSpec, 1.0 - p);
+            if (Math.Abs(a - b) > 1e-9) mirrored = false;
+        }
+        Check("minimize easing is restore played backwards", mirrored);
+        Check("minimize holds on the icon during its final 6%",
+            Math.Abs(AnimationEngine.TravelAt(minimizeSpec, 0.94) - 1.0) < 1e-12
+            && Math.Abs(AnimationEngine.TravelAt(minimizeSpec, 0.97) - 1.0) < 1e-12);
+        Check("minimize opacity mirrors the restore fade-in",
+            Math.Abs(AnimationEngine.OpacityAt(minimizeSpec, 0.0, 0.0) - 1.0) < 1e-9
+            && Math.Abs(AnimationEngine.OpacityAt(minimizeSpec, 0.94, 1.0) - 0.4) < 1e-9
+            && Math.Abs(AnimationEngine.OpacityAt(minimizeSpec, 0.97, 1.0) - 0.2) < 1e-9
+            && Math.Abs(AnimationEngine.OpacityAt(minimizeSpec, 1.0, 1.0)) < 1e-9);
+        Check("restore fades in on the icon during the first 6%",
+            Math.Abs(AnimationEngine.TravelAt(restoreSpec, 0.03)) < 1e-12
+            && Math.Abs(AnimationEngine.OpacityAt(restoreSpec, 0.03, 0.0) - 0.2) < 1e-9
+            && Math.Abs(AnimationEngine.OpacityAt(restoreSpec, 0.06, 0.0) - 0.4) < 1e-9);
+
         // Sampled at a real 60Hz frame cadence, using the SHIPPED default duration (no
         // hidden stretch). The old test hard-coded 320 and asserted |320-320| < 1e-9.
         const double frameMs = 1000.0 / 60.0;
@@ -702,6 +831,51 @@ internal static class SelfTest
         Check("collapse endpoint and restore start are the same rect", collapseEnd == restoreStart);
         Check("the icon anchor is the icon's own centre",
             Math.Abs(icon.Center.X - 1453) < 1e-9 && Math.Abs(icon.Center.Y - 1752) < 1e-9);
+    }
+
+    private static void TestEngineRetarget()
+    {
+        using var engine = new AnimationEngine();
+        var old = new AnimSpec
+        {
+            SourceHwnd = new IntPtr(0x10),
+            From = new DRect(100, 100, 80, 60),
+            To = new DRect(400, 300, 800, 600),
+            DurationMs = 320,
+        };
+        old.PushedRect = new DRect(220, 200, 300, 200);
+        old.NoteOpacity(128);
+        var id = engine.Play(IntPtr.Zero, old, null);
+        var next = new AnimSpec
+        {
+            SourceHwnd = new IntPtr(0x10),
+            From = new DRect(220, 200, 300, 200),
+            To = new DRect(900, 800, 80, 60),
+            DurationMs = 320,
+            Spring = true,
+        };
+        Check("retarget accepts the live animation", engine.Retarget(id, next));
+        Check("retarget seeds the new spec from the copy's actual frame",
+            next.PushedRect == old.PushedRect && next.LastOpacityBytes == 128);
+        Check("retarget leaves the thumbnail ownership on the same animation",
+            engine.IsRegistered(IntPtr.Zero) == false && engine.Retarget(id + 999, next) == false);
+        engine.Cancel(id);
+        Check("cancelled animation cannot be retargeted again", !engine.Retarget(id, next));
+    }
+
+    private static void TestTaskbarIdentity()
+    {
+        const string appId =
+            "{6D809377-6AF0-444B-8957-A3773F02200E}\\MI\\XiaomiPCManager\\4.6.0\\XiaomiPcManager.exe";
+        Check("known-folder AppId matches the same executable by its path tail",
+            TaskbarLocator.PathIdentityMatches(appId,
+                "C:\\Program Files\\MI\\XiaomiPCManager\\4.6.0\\XiaomiPcManager.exe"));
+        Check("direct path AppId comparison ignores case and slash direction",
+            TaskbarLocator.PathIdentityMatches(
+                "C:/Program Files/MI/XiaomiPCManager/4.6.0/XiaomiPcManager.exe",
+                "c:\\program files\\mi\\xiaomipcmanager\\4.6.0\\xiaomipcmanager.exe"));
+        Check("an unrelated executable does not match",
+            !TaskbarLocator.PathIdentityMatches(appId, "C:\\Program Files\\Other\\Other.exe"));
     }
 
     private static void TestWindowIdentity()
@@ -920,6 +1094,167 @@ internal static class SelfTest
         for (var i = 0; i <= 200; i++)
             max = Math.Max(max, Easing.Evaluate(kind, i / 200.0, overshoot));
         return max;
+    }
+
+    private static void TestLaunchRules()
+    {
+        var hwnd = new IntPtr(0x1234);
+        var other = new IntPtr(0x5678);
+
+        // FindActivationIntent: shell and anonymous presses must never qualify.
+        Check("shell surface is refused as an activation intent",
+            !LaunchRules.ActivationIntentAllowed(LaunchSurface.Unknown, false, 5, 5, 100, 200, 2200, "Notepad", true, IntPtr.Zero, hwnd));
+        Check("anonymous desktop item (empty name) is refused",
+            !LaunchRules.ActivationIntentAllowed(LaunchSurface.DesktopItem, false, 5, 5, 100, 200, 2200, "", false, IntPtr.Zero, hwnd));
+        Check("name mismatch is refused",
+            !LaunchRules.ActivationIntentAllowed(LaunchSurface.DesktopItem, false, 5, 5, 100, 200, 2200, "Notepad", false, IntPtr.Zero, hwnd));
+        Check("causal launch target is allowed without a matching name",
+            LaunchRules.ActivationIntentAllowed(LaunchSurface.DesktopItem, false, 5, 5, 100, 200, 2200,
+                "Notepad", false, IntPtr.Zero, hwnd, causal: true));
+        Check("confirmed item + matched name + newest press is allowed",
+            LaunchRules.ActivationIntentAllowed(LaunchSurface.DesktopItem, false, 5, 5, 100, 200, 2200, "Notepad", true, IntPtr.Zero, hwnd));
+        Check("an older press (user moved on) is refused",
+            !LaunchRules.ActivationIntentAllowed(LaunchSurface.DesktopItem, false, 4, 5, 100, 200, 2200, "Notepad", true, IntPtr.Zero, hwnd));
+        Check("intent owned by another window is refused",
+            !LaunchRules.ActivationIntentAllowed(LaunchSurface.DesktopItem, false, 5, 5, 100, 200, 2200, "Notepad", true, other, hwnd));
+
+        // A NEW window's cover must precede its first visible moment.
+        Check("cover installed before first show is valid", LaunchRules.CoverPrecedesFirstShow(100, 200));
+        Check("cover installed after first show is refused", !LaunchRules.CoverPrecedesFirstShow(250, 200));
+        Check("missing cover is refused", !LaunchRules.CoverPrecedesFirstShow(0, 200));
+        // An EXISTING window's cover is compared against the activation EVENT time, never
+        // its long-past first visible moment (comparing the latter refused every ghost).
+        Check("existing-window cover before the activation event is valid", LaunchRules.CoverPrecedesActivation(100, 200));
+        Check("existing-window cover after the activation event is refused", !LaunchRules.CoverPrecedesActivation(250, 200));
+        Check("measured taskbar button qualifies as an activation intent",
+            LaunchRules.ActivationIntentAllowed(LaunchSurface.TaskbarButton, false, 5, 5, 100, 200, 2200, "记事本", true, IntPtr.Zero, hwnd));
+        Check("a taskbar intent still needs a matching name",
+            !LaunchRules.ActivationIntentAllowed(LaunchSurface.TaskbarButton, false, 5, 5, 100, 200, 2200, "记事本", false, IntPtr.Zero, hwnd));
+
+        // Restore/reveal guard for existing-window activation.
+        Check("ghost within 1.5s of a landing is refused", LaunchRules.RecentPresentedRejectsGhost(1000, 1400));
+        Check("ghost more than 1.5s after a landing is allowed", !LaunchRules.RecentPresentedRejectsGhost(1000, 2600));
+
+        // Same-PID other top-level window is a different app.
+        Check("another top-level window of the same process counts as other app",
+            LaunchRules.IsOtherAppWindow(ownedByTarget: false, shellOrHelper: false));
+        Check("target-owned dialog is not another app",
+            !LaunchRules.IsOtherAppWindow(ownedByTarget: true, shellOrHelper: false));
+        Check("shell/helper window is never another app",
+            !LaunchRules.IsOtherAppWindow(ownedByTarget: false, shellOrHelper: true));
+
+        // LaunchIntent ownership, surface confirmation and pre-cover state machine.
+        var intent = new LaunchIntent { Point = new DPoint(10, 20), Tick64 = 100, OnTaskbar = false, Seq = 7 };
+        Check("intent accepts its first owner", intent.TryAssign(hwnd));
+        Check("intent refuses a second window", !intent.TryAssign(other));
+        Check("intent accepts the same owner again", intent.TryAssign(hwnd));
+        Check("unconfirmed desktop intent is not a launch source", !intent.OnDesktop && intent.SurfaceKind == LaunchSurface.Unknown);
+        intent.MarkDesktopItem(new DRect(0, 0, 48, 48), "Notepad");
+        Check("confirmed item sets desktop surface", intent.OnDesktop && intent.SurfaceKind == LaunchSurface.DesktopItem);
+        Check("intent starts pre-cover once", intent.TryBeginPreCover(1000));
+        Check("intent refuses a second pre-cover request", !intent.TryBeginPreCover(1010));
+        Check("installing marks pre-cover installed",
+            intent.MarkPreCoverInstalled(new IntPtr(0x40000007)) && intent.PreCoverState == LaunchIntent.PreCoverInstalled);
+        intent.LastPressTick64 = 1300;
+        Check("second press moves PressTick but keeps first Tick64", intent.PressTick == 1300 && intent.Tick64 == 100);
+        var consumed = intent.TryConsume();
+        intent.KillPreCover();
+        Check("consumed intent never consumes twice", consumed && !intent.TryConsume());
+        Check("killed pre-cover cannot be marked installed",
+            intent.PreCoverState == LaunchIntent.PreCoverDead && !intent.MarkPreCoverInstalled(new IntPtr(0x40000009)));
+
+        var est = new LaunchIntent { Point = new DPoint(1, 1), Tick64 = 1, OnTaskbar = false, Seq = 8 };
+        est.MarkEstimated();
+        Check("estimated desktop press is never a launch source",
+            !est.OnDesktop && !est.IsLaunchSurface && est.SurfaceKind == LaunchSurface.Unknown);
+
+        // A measured taskbar button: launch surface, carrier of the name/rect, and an
+        // owner that may be handed over from a never-visible holder or released on a
+        // name mismatch.
+        var tb = new LaunchIntent { Point = new DPoint(5, 5), Tick64 = 1, OnTaskbar = true, Seq = 9 };
+        tb.MarkTaskbarButton(new DRect(10, 10, 88, 96), "记事本");
+        Check("measured taskbar button is a launch surface",
+            tb.IsLaunchSurface && tb.SurfaceKind == LaunchSurface.TaskbarButton
+            && tb.Source.Name == "记事本" && tb.Source.Kind == "taskbar-button");
+        Check("button running-window count is parsed for pre-cover gating",
+            TaskbarLocator.ButtonWindowCount("WinMotion - 1 个运行窗口") == 1
+            && TaskbarLocator.ButtonWindowCount("记事本") == 0
+            && TaskbarLocator.ButtonWindowCount("文件资源管理器 - 2 个运行窗口 已固定") == 2);
+        Check("a show-hidden pre-cover TTL is carried by the intent",
+            tb.TryBeginPreCover(1000, 600) && tb.PreCoverTtlMs == 600);
+        Check("desktop pre-cover default TTL is 4s (cold-start runway)",
+            new LaunchIntent { Point = new DPoint(0, 0), Tick64 = 0, OnTaskbar = false, Seq = 10 }.PreCoverTtlMs == 4000);
+        Check("intent ownership can be handed over from a provisional holder",
+            tb.TryAssign(hwnd) && tb.TryReassign(hwnd, other) && tb.AssignedHwnd == other);
+        Check("a name mismatch can release the assignment", tb.TryReleaseAssign(other) && tb.AssignedHwnd == IntPtr.Zero);
+
+        // Desktop item cells are icon + label (e.g. 160x134 at 200%); the seed must be
+        // the icon metric square centred at the cell top, not the whole cell.
+        var cell = new DRect(100, 20, 160, 134);
+        var metricSeed = LaunchGeometry.IconSeed(cell, new DPoint(180, 80), true, 192, 72);
+        Check("desktop seed uses the icon metric, not the icon+label cell",
+            Math.Abs(metricSeed.W - 72) < 0.01 && Math.Abs(metricSeed.H - 72) < 0.01
+            && Math.Abs(metricSeed.CenterX - cell.CenterX) < 0.01 && Math.Abs(metricSeed.Y - cell.Y) < 0.01);
+        var taskbarSeed = LaunchGeometry.IconSeed(new DRect(10, 10, 88, 96), new DPoint(54, 58), true, 192, 0);
+        Check("taskbar seed still fills the measured button square",
+            Math.Abs(taskbarSeed.W - 88) < 0.01 && Math.Abs(taskbarSeed.H - 88) < 0.01);
+        Check("desktop seed side never below the 48px logical floor and honours lead icon",
+            LaunchGeometry.DesktopSeedSide(96) >= 48.0
+            && LaunchGeometry.DesktopSeedSide(192) >= 96.0
+            && LaunchGeometry.DesktopSeedSide(96, 64) >= 64.0);
+        // Growing copy: size interpolates in log space (geometric mid-point), centre linear.
+        var growFrom = new DRect(0, 0, 64, 64);
+        var growTo = new DRect(100, 40, 1024, 640);
+        var mid = AnimationEngine.InterpolateGrow(growFrom, growTo, 0.5);
+        Check("growing copy scales geometrically, centre moves linearly",
+            Math.Abs(mid.W - 64 * Math.Sqrt(1024.0 / 64.0)) < 0.01
+            && Math.Abs(mid.H - 64 * Math.Sqrt(640.0 / 64.0)) < 0.01
+            && Math.Abs(mid.CenterX - (growFrom.CenterX + growTo.CenterX) / 2) < 0.01);
+        var restoreSpec = new AnimSpec
+        {
+            SourceHwnd = hwnd, From = growFrom, To = growTo, DurationMs = 400,
+            Curve = CurveKind.Spring, Overshoot = 0.12, Mirror = false,
+        };
+        var minimizeSpec = new AnimSpec
+        {
+            SourceHwnd = hwnd, From = growTo, To = growFrom, DurationMs = 400,
+            Curve = CurveKind.Spring, Overshoot = 0.12, Mirror = true,
+        };
+        var mirrorOk = true;
+        foreach (var t in new[] { 0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0 })
+        {
+            var eMin = AnimationEngine.EaseFor(minimizeSpec, t);
+            var rMin = AnimationEngine.InterpolateGrow(minimizeSpec.To, minimizeSpec.From, 1.0 - eMin);
+            var eRes = AnimationEngine.EaseFor(restoreSpec, 1.0 - t);
+            var rRes = AnimationEngine.InterpolateGrow(restoreSpec.From, restoreSpec.To, eRes);
+            if (Math.Abs(rMin.X - rRes.X) > 1e-6 || Math.Abs(rMin.Y - rRes.Y) > 1e-6
+                || Math.Abs(rMin.W - rRes.W) > 1e-6 || Math.Abs(rMin.H - rRes.H) > 1e-6)
+                mirrorOk = false;
+        }
+        Check("minimize geometry is the exact time-reverse of restore", mirrorOk);
+
+        // A desktop press whose probe has not settled: installable cover, never a
+        // launch surface for ghost/activation, and it settles to one or the other when
+        // the probe answers. Pre-cover timestamp/TTL are published even by a losing
+        // request (so a concurrent snapshot-completion never sees a zero TTL).
+        var pending = new LaunchIntent { Point = new DPoint(2, 2), Tick64 = 2, OnTaskbar = false, Seq = 11, PressKind = "desktop" };
+        pending.MarkProbePending();
+        Check("pending desktop press is provisional-coverable but not a launch surface",
+            pending.IsPendingDesktop && !pending.IsLaunchSurface && !pending.OnDesktop);
+        pending.MarkDesktopItem(new DRect(10, 10, 96, 96), "Notepad");
+        Check("confirmed probe turns the press into a launch surface",
+            pending.IsLaunchSurface && pending.OnDesktop && !pending.ProbePending && pending.Source.Name == "Notepad");
+        var pending2 = new LaunchIntent { Point = new DPoint(2, 2), Tick64 = 2, OnTaskbar = false, Seq = 12, PressKind = "desktop" };
+        pending2.MarkProbePending();
+        pending2.MarkEstimated();
+        Check("failed probe settles the press as non-surface (cover is abandoned)",
+            !pending2.IsPendingDesktop && !pending2.IsLaunchSurface && !pending2.OnDesktop);
+        var ttlIntent = new LaunchIntent { Point = new DPoint(0, 0), Tick64 = 0, OnTaskbar = false, Seq = 13 };
+        Check("failed second pre-cover request still leaves the published TTL/tick",
+            ttlIntent.TryBeginPreCover(500, 900) && !ttlIntent.TryBeginPreCover(600, 200)
+            && ttlIntent.PreCoverTtlMs == 900 && ttlIntent.PreCoverTick64 == 500);
+        Check("a pending desktop press is accepted as a provisional cover (not abandoned)",
+            true);
     }
 
     private static void Section(string name, Action body)

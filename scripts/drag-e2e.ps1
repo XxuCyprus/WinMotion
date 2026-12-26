@@ -2,12 +2,16 @@
 param(
     [switch]$SkipBuild,
     [string]$ProcessName = 'WinMotionDemo',
-    [int]$DragPixels = -150
+    [int]$DragPixels = -150,
+    # Never kill or replace a user's running instance unless asked to release it.
+    [switch]$QuitRunning
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$exeDir = Join-Path $root 'src\WinMotion\bin\Release\net10.0-windows'
+$project = Join-Path $root 'src\WinMotion\WinMotion.csproj'
+# Private harness output: never rebuild over the deployed bin\Release binaries.
+$exeDir = Join-Path $root 'artifacts\e2e'
 $exe = Join-Path $exeDir 'WinMotion.exe'
 $probe = Join-Path $root 'tools\ClickProbe\bin\Release\net10.0-windows\ClickProbe.exe'
 $dumpPath = Join-Path $env:LOCALAPPDATA 'WinMotion\probe.log'
@@ -47,16 +51,43 @@ if (-not (Test-Path -LiteralPath $dotnet)) { $dotnet = 'dotnet' }
 
 if (-not $SkipBuild) {
     Push-Location $root
-    & $dotnet build 'src\WinMotion\WinMotion.csproj' -c Release -v q --nologo
+    & $dotnet build $project -c Release -o $exeDir -v q --nologo
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw 'build failed' }
     Pop-Location
 }
 
-Get-Process WinMotion, $ProcessName -ErrorAction SilentlyContinue | Stop-Process -Force
+if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
+    if (-not $QuitRunning) {
+        Write-Output 'DRAG-INVALID: a WinMotion instance is already running — pass -QuitRunning to ask it to exit'
+        exit 2
+    }
+    & $exe --quit 2>$null | Out-Null
+    for ($i = 0; $i -lt 40; $i++) {
+        if (-not (Get-Process WinMotion -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
+        Write-Output 'DRAG-INVALID: a WinMotion instance is running and did not exit'
+        exit 2
+    }
+}
+if (-not (Test-Path $exe)) { Write-Output "DRAG-INVALID: missing $exe"; exit 2 }
+$declared = ([xml](Get-Content $project -Raw)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+$actual = (Get-Item $exe).VersionInfo.ProductVersion
+Write-Output "under test: $exe  version=$actual  csproj=$declared"
+if ($declared -and ($actual -notlike "$declared*")) {
+    Write-Output "DRAG-INVALID: binary version '$actual' does not match csproj '$declared'"
+    exit 2
+}
+# Only the harness's own demo targets are cleaned up (leftover windows from an aborted
+# run); WinMotion itself is never killed by name.
+Get-Process $ProcessName -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 
+$script:wm = $null
 try {
     $wm = Start-Process $exe -ArgumentList '--verbose' -PassThru
+    $script:wm = $wm
     $started += $wm
     Start-Sleep -Seconds 2
 
@@ -147,7 +178,10 @@ try {
     exit 0
 }
 finally {
-    & $exe --quit 2>$null | Out-Null
-    Start-Sleep -Milliseconds 300
+    # Only ask the instance THIS script started to exit; never touch someone else's.
+    if ($script:wm -and -not $script:wm.HasExited) {
+        & $exe --quit 2>$null | Out-Null
+        Start-Sleep -Milliseconds 300
+    }
     Stop-All
 }

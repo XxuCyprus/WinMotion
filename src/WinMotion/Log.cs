@@ -108,6 +108,8 @@ internal static class Log
         => WriteRaw($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {msg}{Environment.NewLine}");
 
     private static readonly object DiskGate = new();
+    /// <summary>Kept beside the active file: .1 .. .4 (2MB × 5 total).</summary>
+    private const int MaxLogBackups = 4;
 
     private static void WriteRaw(string line)
     {
@@ -119,16 +121,26 @@ internal static class Log
                 var fi = new FileInfo(FilePath);
                 if (fi.Exists && fi.Length > 2 * 1024 * 1024)
                 {
-                    // rotate, never destroy: the previous log is the only forensic
+                    // rotate, never destroy: the previous logs are the only forensic
                     // evidence available when a bug report says "it stopped working".
+                    // Five files (main + .1 .. .4) keep several days of history at 2MB
+                    // each; the old single rotation kept roughly 18 hours on a busy day.
                     // A locked target must degrade to appending to the oversized file —
                     // letting this throw skipped the append below and dropped EVERY
                     // subsequent line for the rest of the session, silently.
                     try
                     {
-                        var previous = FilePath + ".1";
-                        if (File.Exists(previous)) File.Delete(previous);
-                        File.Move(FilePath, previous);
+                        for (var i = MaxLogBackups - 1; i >= 1; i--)
+                        {
+                            var from = FilePath + "." + i;
+                            var to = FilePath + "." + (i + 1);
+                            if (!File.Exists(from)) continue;
+                            if (File.Exists(to)) File.Delete(to);
+                            File.Move(from, to);
+                        }
+                        var first = FilePath + ".1";
+                        if (File.Exists(first)) File.Delete(first);
+                        File.Move(FilePath, first);
                     }
                     catch { /* locked or transient: keep writing, retry next line */ }
                 }

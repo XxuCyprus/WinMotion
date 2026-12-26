@@ -18,8 +18,9 @@ internal static class FirstPaint
     public const int MaxHoldMs = 280;
     public const int PollMs = 16;
 
-    /// <summary>Fixed hold by window family: ordinary Win32 100ms, slow-painting
-    /// Chromium/Electron/WinUI/UWP and untitled cold starts 240ms.</summary>
+    /// <summary>Fixed hold by window family: ordinary Win32 48ms, Chromium/Electron/WinUI/UWP
+    /// 64ms and untitled cold starts 96ms (the faster landing capture no longer adds a
+    /// full-screen readback to this budget).</summary>
     public static int HoldMsFor(IntPtr hwnd)
     {
         var cls = WindowHelpers.GetClassName(hwnd);
@@ -31,8 +32,8 @@ internal static class FirstPaint
             || cls.Contains("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase)
             || cls.Contains("XamlWindow", StringComparison.OrdinalIgnoreCase)
             || cls.Contains("Microsoft.UI.Content.DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase))
-            return 240;
-        if (WindowHelpers.GetTitle(hwnd).Length == 0) return 240;
-        return 100;
+            return 64;
+        if (WindowHelpers.GetTitle(hwnd).Length == 0) return 96;
+        return 48;
     }
 }

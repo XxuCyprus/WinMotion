@@ -1,9 +1,13 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 namespace WinMotion;
 
 /// <summary>
-/// Invisible, click-through, always-on-top window that hosts DWM thumbnails.
+/// Invisible, click-through window that hosts DWM thumbnails. A HOT layer is
+/// topmost (WS_EX_TOPMOST) and carries minimize/restore and claimed open flights so
+/// copies stay above the taskbar and any new foreground window; a QUIET layer is a
+/// normal-band window placed below the foreground for background/MovedOn opens.
 /// Thumbnails are composited by DWM on top of this window's own surface, so a
 /// color-keyed (fully transparent) surface works: only the thumbnails are seen.
 /// Lives on the watcher thread (the thread that owns all DWM thumbnail handles).
@@ -26,8 +30,15 @@ internal sealed class OverlayHost : Form
 
     public event Action? Pump;
 
-    public OverlayHost()
+    private readonly bool _topmost;
+
+    /// <summary>True for a hot flight layer (topmost band); false for the quiet layer
+    /// and the pre-park layer, which live in the normal band below the foreground.</summary>
+    public bool IsHotLayer => _topmost;
+
+    public OverlayHost(bool topmost = false)
     {
+        _topmost = topmost;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -44,14 +55,12 @@ internal sealed class OverlayHost : Form
         {
             var cp = base.CreateParams;
             cp.Style = unchecked((int)NativeMethods.WS_POPUP);
-            // NOT WS_EX_TOPMOST: the layer is placed relative to its target/foreground.
-            // A global topmost layer painted copies (and their frozen frames) over the
-            // user's current window even for background/MovedOn landings.
             cp.ExStyle |= unchecked((int)(
                 NativeMethods.WS_EX_LAYERED |
                 NativeMethods.WS_EX_TRANSPARENT |
                 NativeMethods.WS_EX_NOACTIVATE |
                 NativeMethods.WS_EX_TOOLWINDOW));
+            if (_topmost) cp.ExStyle |= unchecked((int)NativeMethods.WS_EX_TOPMOST);
             return cp;
         }
     }
@@ -84,38 +93,126 @@ internal sealed class OverlayHost : Form
     {
         ClearExpiredFreezes();
         var bounds = NativeMethods.GetVirtualScreenBounds();
-        var insertAfter = ChooseInsertAfter(target, claimed);
-        NativeMethods.SetWindowPos(Handle, insertAfter,
+        // HOT: always the topmost band. The taskbar (Shell_TrayWnd) is topmost and a new
+        // foreground window is inserted at the top of the normal band; a normal-band host
+        // was covered by both, which is how minimize/restore/open copies disappeared
+        // mid-flight. QUIET: normal band directly below the foreground so a background or
+        // MovedOn flight never paints over what the user is looking at.
+        var insertAfter = _topmost ? NativeMethods.HWND_TOPMOST : QuietInsertAfter(target);
+        var ok = NativeMethods.SetWindowPos(Handle, insertAfter,
             (int)bounds.X + EdgeInset, (int)bounds.Y + EdgeInset,
             (int)bounds.W - EdgeInset * 2, (int)bounds.H - EdgeInset * 2,
             NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+        var err = Marshal.GetLastWin32Error();
+        Log.Info($"host show 0x{Handle.ToInt64():X} ok={ok} err={err} hot={_topmost} "
+                 + $"after=0x{insertAfter.ToInt64():X} vis={NativeMethods.IsWindowVisible(Handle)} top={IsTopmost(Handle)}");
     }
 
-    /// <summary>Place the layer in the band of its target: claimed flights above the
-    /// foreground/taskbar (topmost only when the target is topmost), background/MovedOn
-    /// flights directly below the foreground so they never cover it.</summary>
-    public static IntPtr ChooseInsertAfter(IntPtr target, bool claimed)
+    /// <summary>Shows the layer for a flight and validates that the OS actually put it
+    /// where we asked: visible and topmost. A retry re-asserts the top of the band and
+    /// the show state; callers log the verdict and, when it still fails, choose another
+    /// hot host instead of animating onto an unusable layer.</summary>
+    public bool TryShowForFlight(IntPtr target, bool claimed, out string why)
+    {
+        ShowForFlight(target, claimed);
+        if (IsTopmost(Handle))
+        {
+            why = "ok";
+            return true;
+        }
+        var okTop = NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOP, 0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        var topErr = Marshal.GetLastWin32Error();
+        if (!NativeMethods.IsWindowVisible(Handle))
+            NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNOACTIVATE);
+        ShowForFlight(target, claimed);
+        var ok = NativeMethods.IsWindowVisible(Handle) && IsTopmost(Handle);
+        why = ok
+            ? "ok-retry"
+            : $"FAIL vis={NativeMethods.IsWindowVisible(Handle)} top={IsTopmost(Handle)} "
+              + $"err={Marshal.GetLastWin32Error()} retryTop={okTop} retryErr={topErr}";
+        return ok;
+    }
+
+    private static IntPtr QuietInsertAfter(IntPtr target)
     {
         var fg = NativeMethods.GetForegroundWindow();
-        var targetTopmost = target != IntPtr.Zero && IsTopmost(target);
-        if (claimed)
-        {
-            var reference = fg != IntPtr.Zero ? fg : NativeMethods.FindWindowW("Shell_TrayWnd", null);
-            if (reference == IntPtr.Zero) return IntPtr.Zero;
-            if (IsTopmost(reference) || targetTopmost) return NativeMethods.HWND_TOPMOST;
-            var above = NativeMethods.GetWindow(reference, NativeMethods.GW_HWNDPREV);
-            return above != IntPtr.Zero ? above : NativeMethods.HWND_TOP;
-        }
-        if (fg == IntPtr.Zero || fg == target) return NativeMethods.HWND_TOP;
-        // A topmost foreground (media player, game overlay): normal-band HWND_TOP stays
-        // BELOW it without inserting a normal window into the topmost band.
-        if (IsTopmost(fg) && !targetTopmost) return NativeMethods.HWND_TOP;
+        if (fg == IntPtr.Zero) return NativeMethods.HWND_TOP;
+        // Target already foreground: pass the TARGET, which puts the quiet host directly
+        // BELOW it. The old early return used HWND_TOP here, i.e. the top of the normal
+        // band — above the foreground target, so a "quiet" background/MovedOn copy flew
+        // over the very window it promised never to cover.
+        if (fg == target) return target;
+        // topmost foreground: HWND_TOP of the normal band stays below it without
+        // inserting a normal window into the topmost band
+        if (IsTopmost(fg) && (target == IntPtr.Zero || !IsTopmost(target))) return NativeMethods.HWND_TOP;
         return fg;
     }
 
-    private static bool IsTopmost(IntPtr hwnd)
+    /// <summary>Re-asserts a HOT host above a window that just became foreground (a new
+    /// foreground is inserted at the top of the topmost band and otherwise covers the
+    /// flying copy until the next frame). No-op for a non-topmost host.</summary>
+    public void RaiseHot()
+    {
+        if (!_topmost || !NativeMethods.IsWindow(Handle)) return;
+        var ok = NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        var err = Marshal.GetLastWin32Error();
+        if (!ok)
+            Log.Info($"host raise 0x{Handle.ToInt64():X} failed ok={ok} err={err} vis={NativeMethods.IsWindowVisible(Handle)} top={IsTopmost(Handle)}");
+        else if (Log.Verbose)
+            Log.Debug($"host raise 0x{Handle.ToInt64():X} ok=True err={err} vis={NativeMethods.IsWindowVisible(Handle)} top={IsTopmost(Handle)}");
+    }
+
+    /// <summary>True MovedOn discovered mid-flight: drop the hot layer back into the normal
+    /// band directly below <paramref name="fg"/> so the flying copy stops covering the
+    /// window the user moved to.</summary>
+    public void DemoteBelow(IntPtr fg)
+    {
+        if (!NativeMethods.IsWindow(Handle)) return;
+        var ok1 = NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        var err1 = Marshal.GetLastWin32Error();
+        var after = QuietInsertAfter(IntPtr.Zero);
+        if (fg != IntPtr.Zero && fg != Handle)
+            after = IsTopmost(fg) ? NativeMethods.HWND_TOP : fg;
+        var ok2 = NativeMethods.SetWindowPos(Handle, after, 0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        var err2 = Marshal.GetLastWin32Error();
+        if (!ok1 || !ok2)
+            Log.Info($"host demote 0x{Handle.ToInt64():X} ok1={ok1} err1={err1} ok2={ok2} err2={err2} after=0x{after.ToInt64():X}");
+    }
+
+    internal static bool IsTopmost(IntPtr hwnd)
         => hwnd != IntPtr.Zero
            && (NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOPMOST) != 0;
+
+    /// <summary>True when <paramref name="host"/> sits above <paramref name="fg"/> in the
+    /// live z-order. Walks top-down from the very top of the topmost band (first encounter
+    /// wins), so both a topmost host over a normal foreground and a normal host below it
+    /// answer truthfully.</summary>
+    internal static bool HostAboveForeground(OverlayHost host, IntPtr fg)
+    {
+        try
+        {
+            // GetWindow(NULL, GW_HWNDFIRST) returns NULL on this platform; only
+            // GetTopWindow(NULL) actually yields the topmost window of the z-order.
+            var h = NativeMethods.GetTopWindow(IntPtr.Zero);
+            for (var i = 0; i < 2048 && h != IntPtr.Zero; i++)
+            {
+                if (h == host.Handle) return true;
+                if (h == fg) return false;
+                h = NativeMethods.GetWindow(h, NativeMethods.GW_HWNDNEXT);
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static readonly ConcurrentDictionary<IntPtr, byte> LiveHandles = new();
+
+    internal static bool IsOverlayHandle(IntPtr hwnd)
+        => hwnd != IntPtr.Zero && LiveHandles.ContainsKey(hwnd);
 
     /// <summary>
     /// Slot the host directly BELOW <paramref name="above"/> in the z-order.
@@ -128,8 +225,10 @@ internal sealed class OverlayHost : Form
     public void ParkBelow(IntPtr above)
     {
         if (above == IntPtr.Zero) return;
-        NativeMethods.SetWindowPos(Handle, above, 0, 0, 0, 0,
+        var ok = NativeMethods.SetWindowPos(Handle, above, 0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        if (!ok)
+            Log.Info($"host park-below 0x{Handle.ToInt64():X} failed err={Marshal.GetLastWin32Error()} after=0x{above.ToInt64():X}");
     }
 
     /// <summary>
@@ -146,8 +245,21 @@ internal sealed class OverlayHost : Form
         // cannot be seen or reached anyway.
         ClearExpiredFreezes();
         if (!NativeMethods.IsWindowVisible(Handle)) return;
-        NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_BOTTOM, 0, 0, 0, 0,
+        // A hot layer is topmost: HWND_BOTTOM alone keeps it at the bottom of the topmost
+        // band (still above every normal window). Drop topmost first so idle lands behind
+        // everything; the next ShowForFlight(HWND_TOPMOST) re-promotes it.
+        if (_topmost)
+        {
+            var ok1 = NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            var err1 = Marshal.GetLastWin32Error();
+            if (!ok1) Log.Info($"host park-notopmost 0x{Handle.ToInt64():X} failed err={err1}");
+        }
+        var ok2 = NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_BOTTOM, 0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        var err2 = Marshal.GetLastWin32Error();
+        if (!ok2) Log.Info($"host park-bottom 0x{Handle.ToInt64():X} failed err={err2}");
+        else if (Log.Verbose) Log.Debug($"host park 0x{Handle.ToInt64():X} ok=True err={err2}");
     }
 
     // ----------------------------------------------------------------- frozen frame
@@ -169,6 +281,148 @@ internal sealed class OverlayHost : Form
     }
 
     private readonly List<FreezeSlot> _freezes = new();
+    /// <summary>Full-screen pre-launch pictures for LaunchGhost. Kept separate from the
+    /// target-rect landing freezes: a ghost covers the WHOLE desktop (so an existing app
+    /// being activated and a create-visible window cannot flash around the copy), and it
+    /// must never be AlignFreeze-scaled into the target rect at reveal.</summary>
+    private sealed class GhostSlot
+    {
+        public IntPtr Hwnd;
+        public Bitmap? Img;
+        public long ExpiresAtMs;
+    }
+    private readonly List<GhostSlot> _ghosts = new();
+
+    public bool InstallGhost(IntPtr hwnd, Bitmap fullScreen, long ttlMs = 5000)
+    {
+        if (fullScreen == null) return false;
+        lock (_freezes)
+        {
+            for (var i = _ghosts.Count - 1; i >= 0; i--)
+                if (_ghosts[i].Hwnd == hwnd)
+                {
+                    _ghosts[i].Img?.Dispose();
+                    _ghosts.RemoveAt(i);
+                }
+            _ghosts.Add(new GhostSlot
+            {
+                Hwnd = hwnd,
+                Img = fullScreen,
+                ExpiresAtMs = Environment.TickCount64 + Math.Max(200, ttlMs),
+            });
+        }
+        RepaintNow();
+        return true;
+    }
+
+    public bool HasGhost(IntPtr hwnd)
+    {
+        lock (_freezes)
+            foreach (var g in _ghosts)
+                if (g.Hwnd == hwnd && g.Img != null) return true;
+        return false;
+    }
+
+    /// <summary>A pre-press cover is installed before any window exists (keyed by a
+    /// synthetic slot from the launch intent). When the window appears the same picture
+    /// is re-keyed to the real hwnd — the cover was already up before the window ever
+    /// became visible, so nothing is captured or installed after the fact.</summary>
+    public bool RebindGhost(IntPtr fromKey, IntPtr toKey)
+    {
+        if (fromKey == IntPtr.Zero || toKey == IntPtr.Zero) return false;
+        if (fromKey == toKey) return HasGhost(toKey);
+        var moved = false;
+        lock (_freezes)
+        {
+            for (var i = _ghosts.Count - 1; i >= 0; i--)
+            {
+                if (_ghosts[i].Hwnd != toKey) continue;
+                _ghosts[i].Img?.Dispose();
+                _ghosts.RemoveAt(i);
+            }
+            for (var i = 0; i < _ghosts.Count; i++)
+            {
+                if (_ghosts[i].Hwnd != fromKey) continue;
+                _ghosts[i].Hwnd = toKey;
+                // The slot is owned by a FLIGHT now: renew its life so another flight on
+                // this host (ShowForFlight -> ClearExpiredFreezes) cannot clear the cover
+                // mid-air because the install-time TTL ran out.
+                _ghosts[i].ExpiresAtMs = Environment.TickCount64 + 2000;
+                moved = _ghosts[i].Img != null;
+                break;
+            }
+        }
+        if (moved) RepaintNow();
+        return moved;
+    }
+
+    /// <summary>Read-only lookup of the installed cover bitmap (no repaint, no transfer).
+    /// Paired with <see cref="DetachGhost"/> so the cover layer keeps painting the
+    /// picture until the flight layer has installed the identical one.</summary>
+    public Bitmap? PeekGhost(IntPtr hwnd)
+    {
+        lock (_freezes)
+            for (var i = 0; i < _ghosts.Count; i++)
+                if (_ghosts[i].Hwnd == hwnd && _ghosts[i].Img != null) return _ghosts[i].Img;
+        return null;
+    }
+
+    /// <summary>Removes the cover slot for <paramref name="hwnd"/> WITHOUT disposing the
+    /// bitmap (ownership already moved to another host) and repaints.</summary>
+    public Bitmap? DetachGhost(IntPtr hwnd)
+    {
+        Bitmap? img = null;
+        lock (_freezes)
+        {
+            for (var i = _ghosts.Count - 1; i >= 0; i--)
+            {
+                if (_ghosts[i].Hwnd != hwnd) continue;
+                img = _ghosts[i].Img;
+                _ghosts[i].Img = null;
+                _ghosts.RemoveAt(i);
+                break;
+            }
+        }
+        if (img != null) RepaintNow();
+        return img;
+    }
+
+    /// <summary>Detaches the cover bitmap for <paramref name="hwnd"/> without disposing
+    /// it. Used to hand an installed pre-cover from the dedicated cover layer to a flight
+    /// layer (the ghost then owns the normal flight accounting).</summary>
+    public Bitmap? TakeGhost(IntPtr hwnd)
+    {
+        Bitmap? img = null;
+        lock (_freezes)
+        {
+            for (var i = _ghosts.Count - 1; i >= 0; i--)
+            {
+                if (_ghosts[i].Hwnd != hwnd) continue;
+                img = _ghosts[i].Img;
+                _ghosts[i].Img = null;
+                _ghosts.RemoveAt(i);
+                break;
+            }
+        }
+        if (img != null) RepaintNow();
+        return img;
+    }
+
+    public void ClearGhost(IntPtr hwnd)
+    {
+        var n = 0;
+        lock (_freezes)
+        {
+            for (var i = _ghosts.Count - 1; i >= 0; i--)
+                if (_ghosts[i].Hwnd == hwnd)
+                {
+                    _ghosts[i].Img?.Dispose();
+                    _ghosts.RemoveAt(i);
+                    n++;
+                }
+        }
+        if (n > 0) RepaintNow();
+    }
 
     /// <summary>
     /// Photographs what is currently on screen at <paramref name="screenRect"/> and paints
@@ -179,9 +433,9 @@ internal sealed class OverlayHost : Form
     /// --------------------------------------------
     /// A window whose whole job is "sit on top of someone else's window" is a liability:
     /// it outlives its reason if any release path is missed, and a stale one is literally
-    /// a picture of an app that no longer responds. This host is already the topmost,
-    /// click-through, colour-keyed surface the copy lives on, and it is parked at the
-    /// BOTTOM of the z-order the moment the flight ends — so the worst possible failure
+    /// a picture of an app that no longer responds. The landing freezes on the SAME
+    /// host that carries the copy (see WindowRecord.FlightHost), and that host is parked
+    /// out of the way the moment its flight ends — so the worst possible failure
     /// (a picture that is never cleared) is invisible instead of fatal.
     ///
     /// Returns false when there is nothing trustworthy to freeze; the caller then reveals
@@ -220,7 +474,15 @@ internal sealed class OverlayHost : Form
         });
     }
 
-    private bool InstallFreeze(IntPtr hwnd, DRect screenRect, Bitmap bmp)
+    /// <summary>
+    /// Installs a caller-supplied picture (a pre-launch screen snapshot for LaunchGhost)
+    /// on the same cover surface the landing freeze uses. The slot stays alive for
+    /// <paramref name="ttlMs"/>; landing's AlignFreeze/ClearFreeze then take it over.
+    /// </summary>
+    public bool InstallCover(IntPtr hwnd, DRect screenRect, Bitmap cropped, long ttlMs = 5000)
+        => cropped != null && screenRect.IsValid && InstallFreeze(hwnd, screenRect, cropped, ttlMs);
+
+    private bool InstallFreeze(IntPtr hwnd, DRect screenRect, Bitmap bmp, long ttlMs = 1200)
     {
         var origin = NativeMethods.GetVirtualScreenBounds();
         var w = bmp.Width;
@@ -244,7 +506,7 @@ internal sealed class OverlayHost : Form
                 At = at,
                 W = w,
                 H = h,
-                ExpiresAtMs = Environment.TickCount64 + 1200,
+                ExpiresAtMs = Environment.TickCount64 + Math.Max(200, ttlMs),
             });
         }
         RepaintNow();
@@ -308,11 +570,18 @@ internal sealed class OverlayHost : Form
     /// window's unpainted surface.</summary>
     public void ClearAllFreezes()
     {
+        var n = 0;
         lock (_freezes)
         {
-            if (DropLocked(_ => true) == 0) return;
+            n += DropLocked(_ => true);
+            for (var i = _ghosts.Count - 1; i >= 0; i--)
+            {
+                _ghosts[i].Img?.Dispose();
+                _ghosts.RemoveAt(i);
+                n++;
+            }
         }
-        RepaintNow();
+        if (n > 0) RepaintNow();
     }
 
     /// <summary>Drops the pictures whose hold has run out, keeps the ones still covering a
@@ -321,11 +590,19 @@ internal sealed class OverlayHost : Form
     public void ClearExpiredFreezes()
     {
         var now = Environment.TickCount64;
+        var n = 0;
         lock (_freezes)
         {
-            if (DropLocked(f => now >= f.ExpiresAtMs) == 0) return;
+            n += DropLocked(f => now >= f.ExpiresAtMs);
+            for (var i = _ghosts.Count - 1; i >= 0; i--)
+                if (now >= _ghosts[i].ExpiresAtMs)
+                {
+                    _ghosts[i].Img?.Dispose();
+                    _ghosts.RemoveAt(i);
+                    n++;
+                }
         }
-        RepaintNow();
+        if (n > 0) RepaintNow();
     }
 
     private int DropLocked(Predicate<FreezeSlot> match)
@@ -348,8 +625,26 @@ internal sealed class OverlayHost : Form
         Update();          // synchronous WM_PAINT: the picture is in the surface NOW
     }
 
+    /// <summary>Screen readback used for pre-press snapshots and landing freezes.
+    /// Prefers the DXGI Desktop Duplication sampler (a few ms, does not stall DWM);
+    /// falls back to the GDI BitBlt + CAPTUREBLT path only when duplication is
+    /// unavailable or the rectangle is outside the duplicated output.</summary>
+    internal static Bitmap? CaptureScreenLayered(int x, int y, int w, int h)
+    {
+        try
+        {
+            var dx = DesktopFrameSource.TryCapture(x, y, w, h);
+            if (dx != null) return dx;
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"dxgi capture failed, falling back to BitBlt: {ex.Message}");
+        }
+        return CaptureScreenBitBlt(x, y, w, h);
+    }
+
     /// <summary>
-    /// Screen readback that INCLUDES layered windows.
+    /// Legacy screen readback that INCLUDES layered windows (BitBlt + CAPTUREBLT).
     ///
     /// `Graphics.CopyFromScreen` cannot express this: it validates the raster op against
     /// the CopyPixelOperation enum and rejects SRCCOPY|CAPTUREBLT (0x40CC0020), so the one
@@ -362,7 +657,7 @@ internal sealed class OverlayHost : Form
     /// drivers, and GDI+ would composite the whole picture away (A=0) — invisible on this
     /// machine, broken on the next one, with nothing in the log to show for it.
     /// </summary>
-    private static Bitmap? CaptureScreenLayered(int x, int y, int w, int h)
+    private static Bitmap? CaptureScreenBitBlt(int x, int y, int w, int h)
     {
         var screen = GetDC(IntPtr.Zero);
         if (screen == IntPtr.Zero) return null;
@@ -400,9 +695,9 @@ internal sealed class OverlayHost : Form
                 // contiguous stride in the overwhelming majority of cases: copy once.
                 if (data.Stride == w * 4)
                 {
-                    var buf = new byte[w * h * 4];
-                    Marshal.Copy(bits, buf, 0, buf.Length);
-                    Marshal.Copy(buf, 0, data.Scan0, buf.Length);
+                    // one direct native copy: the temporary 20MB byte[] per freeze was
+                    // pure overhead on the landing critical path
+                    MoveMemory(data.Scan0, bits, (UIntPtr)(long)(w * h * 4));
                 }
                 else
                 {
@@ -457,6 +752,7 @@ internal sealed class OverlayHost : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        LiveHandles[Handle] = 0;
         NativeMethods.SetLayeredWindowAttributes(Handle, ColorKey, 255, NativeMethods.LWA_COLORKEY);
         // bring it up ONCE, at startup: every later show would cost a surface allocation
         // (see ShowForFlight)
@@ -464,6 +760,16 @@ internal sealed class OverlayHost : Form
         _ = NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_BOTTOM,
             0, 0, 0, 0, NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE
                        | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+        // ShowInTaskbar=false makes WinForms attach a hidden owner window; moving that
+        // owner drags the host out of the topmost band with it. The host already carries
+        // WS_EX_TOOLWINDOW, so it stays out of the taskbar and Alt+Tab without an owner.
+        NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, IntPtr.Zero);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        LiveHandles.TryRemove(Handle, out _);
+        base.OnHandleDestroyed(e);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -474,6 +780,17 @@ internal sealed class OverlayHost : Form
         base.OnPaint(e);
         lock (_freezes)
         {
+            foreach (var g in _ghosts)
+            {
+                if (g.Img == null) continue;
+                // The host origin is (virtual origin + EdgeInset); drawing the virtual
+                // screen image at -EdgeInset puts every captured pixel back where it was.
+                // Explicit pixel units: the DPI-scaled overload would resize a 2880x1800
+                // capture at 200% and push the cover out of alignment with the desktop.
+                e.Graphics.DrawImage(g.Img,
+                    new Rectangle(-EdgeInset, -EdgeInset, g.Img.Width, g.Img.Height),
+                    0, 0, g.Img.Width, g.Img.Height, GraphicsUnit.Pixel);
+            }
             foreach (var f in _freezes)
             {
                 if (f.Img == null) continue;
@@ -497,6 +814,8 @@ internal sealed class OverlayHost : Form
             {
                 foreach (var f in _freezes) f.Img?.Dispose();
                 _freezes.Clear();
+                foreach (var g in _ghosts) g.Img?.Dispose();
+                _ghosts.Clear();
             }
         }
         base.Dispose(disposing);
@@ -562,4 +881,6 @@ internal sealed class OverlayHost : Form
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll")] private static extern bool BitBlt(
         IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
+    [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory", SetLastError = false)]
+    private static extern void MoveMemory(IntPtr dest, IntPtr src, UIntPtr count);
 }

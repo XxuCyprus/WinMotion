@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 
 namespace WinMotion;
 
@@ -38,6 +38,18 @@ internal static class WindowFilter
         "URL Moniker Notification Window",        // explorer plumbing — CreateWindowEx storms on every folder open
         "WinUI_urlmonMessageWindow",              // explorer WinUI plumbing
         "ShellHandwritingWorkerWindowClass",      // explorer ink helper
+        "TopLevelWindowForOverflowXamlIsland",    // taskbar tray overflow flyout (shell helper)
+        "SystemUserAdapterWindowClass",           // shell system-user adapter helper
+
+        // Pure plumbing that LOOKS like a captioned window and used to take the full dim
+        // budget and sender lanes away from the real window during cold starts
+        // (measured: OfficePowerManagerWindow ~220-400ms each, Chrome_MessageWindow
+        // 1985ms, urlmonMessageWindow 1015ms, XAMLMessageWindowClass, DcppUserAdapter...).
+        "urlmonMessageWindow",
+        "Chrome_MessageWindow",
+        "OfficePowerManagerWindow",
+        "XAMLMessageWindowClass",
+        "DcppUserAdapterWindowClass",
 
         // Screen-capture surfaces (Win+Shift+S and the standalone snipping tool). The
         // press path has its own guard, but the DIM does not: these windows are created
@@ -62,6 +74,12 @@ internal static class WindowFilter
         "EdgeUiInput",                            // shell input-UI family
         "SnipOverlay",                            // snipping overlay family (spelling varies by build)
         "SnippingOverlay",                        // older / Insider spelling
+        "OfficePowerManagerWindow",               // Office power/message helper (suffix variants)
+        "urlmonMessageWindow",                    // URL moniker plumbing window
+        "Chrome_MessageWindow",                   // Chromium message-only plumbing
+        "XAMLMessageWindow",                      // XAML message helper
+        "DcppUserAdapterWindow",                  // shell adapter helper
+        "Windows Terminal ",                      // per-instance Terminal IPC helper (space + GUID)
     };
 
     public static bool IsTopLevel(IntPtr hwnd)
@@ -85,11 +103,14 @@ internal static class WindowFilter
         if ((exStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0) return false;
         if (IsExplorerHelper(hwnd)) return false;
         // Chromium/Electron helper windows are created like real windows but have no
-        // taskbar identity and only consume dim lanes / ledger entries.
+        // taskbar identity and only consume dim lanes / ledger entries. Chrome_WidgetWin_0
+        // is deliberately NOT excluded here: CEF apps (WeChatAppEx) publish their MAIN
+        // window under that class, and excluding the whole class made every one of them
+        // permanently unanimated. Style/owner checks below already reject the real
+        // helpers (tool windows, owned popups); IsPrimeCreate gives the rest the low budget.
         var cls = WindowHelpers.GetClassName(hwnd);
         if (cls.Contains("Crashpad", StringComparison.OrdinalIgnoreCase)
-            || cls.Contains("SessionEndWatcher", StringComparison.OrdinalIgnoreCase)
-            || cls.Contains("Chrome_WidgetWin_0", StringComparison.OrdinalIgnoreCase)) return false;
+            || cls.Contains("SessionEndWatcher", StringComparison.OrdinalIgnoreCase)) return false;
         if ((style & NativeMethods.WS_CAPTION) != 0) return true;
         if ((exStyle & NativeMethods.WS_EX_APPWINDOW) != 0) return true;
         // Frameless app windows (kiosk-style, some launchers): thick-framed, non-popup.
@@ -127,7 +148,16 @@ internal static class WindowFilter
         var cls = WindowHelpers.GetClassName(hwnd);
         if (cls.Contains("Crashpad", StringComparison.OrdinalIgnoreCase)
             || cls.Contains("SessionEndWatcher", StringComparison.OrdinalIgnoreCase)) return false;
-        return (style & NativeMethods.WS_CAPTION) != 0
+        if ((style & NativeMethods.WS_CAPTION) == 0 && (ex & NativeMethods.WS_EX_APPWINDOW) == 0
+            && !((style & NativeMethods.WS_THICKFRAME) != 0 && (style & NativeMethods.WS_POPUP) == 0))
+            return false;
+        // A bare WS_CAPTION with no system menu / minimize box / app-window bit is a
+        // message or plumbing window (message-only hosts, power managers, update
+        // helpers). Real top-level app windows almost always carry at least one of these;
+        // without this test they took the FULL retry runway, each refused attempt
+        // blocking a sender lane for hundreds of milliseconds during a cold start.
+        return (style & NativeMethods.WS_SYSMENU) != 0
+               || (style & NativeMethods.WS_MINIMIZEBOX) != 0
                || (ex & NativeMethods.WS_EX_APPWINDOW) != 0
                || ((style & NativeMethods.WS_THICKFRAME) != 0 && (style & NativeMethods.WS_POPUP) == 0);
     }
@@ -383,6 +413,22 @@ internal static class WindowHelpers
 
     private static readonly ConcurrentDictionary<(uint Pid, long Created), string> ExePaths = new();
 
+    /// <summary>Process creation FILETIME (UTC) for the window's process, or 0 when the
+    /// process cannot be queried (elevated/protected). Used by the causal launch-target
+    /// test: a process that started after the press IS the app the shortcut launched.</summary>
+    public static long GetProcessStartFileTime(IntPtr hwnd)
+    {
+        var pid = GetProcessId(hwnd);
+        if (pid == 0) return 0;
+        var h = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return 0;
+        try
+        {
+            return NativeMethods.GetProcessTimes(h, out var c, out _, out _, out _) ? c : 0L;
+        }
+        finally { NativeMethods.CloseHandle(h); }
+    }
+
     /// <summary>Full executable path of the window's process (cached per pid+creation).</summary>
     public static string GetExePath(IntPtr hwnd)
     {
@@ -460,7 +506,10 @@ internal static class WindowHelpers
             try
             {
                 using var p = System.Diagnostics.Process.GetProcessById((int)k.Pid);
-                var path = p.MainModule?.FileName;
+                // QueryFullProcessImageName (via GetExePath) works across elevation; the
+                // old Process.MainModule throws for elevated apps (小米电脑管家), leaving
+                // their taskbar button with an empty display name and unpaired forever.
+                var path = GetExePathForPid(k.Pid);
                 if (string.IsNullOrEmpty(path)) return p.ProcessName;
                 var desc = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileDescription;
                 return string.IsNullOrWhiteSpace(desc) ? p.ProcessName : desc.Trim();
@@ -470,5 +519,19 @@ internal static class WindowHelpers
                 return string.Empty;
             }
         });
+    }
+
+    private static string GetExePathForPid(uint pid)
+    {
+        var h = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return string.Empty;
+        try
+        {
+            var sb = new System.Text.StringBuilder(1024);
+            uint len = (uint)sb.Capacity;
+            return NativeMethods.QueryFullProcessImageNameW(h, 0, sb, ref len) ? sb.ToString() : string.Empty;
+        }
+        catch { return string.Empty; }
+        finally { NativeMethods.CloseHandle(h); }
     }
 }

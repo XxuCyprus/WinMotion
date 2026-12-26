@@ -55,6 +55,10 @@ internal sealed class WindowRecord
     }
     public DPoint? Origin;      // the window's birthplace (kept for its whole life)
     public bool DimOk;          // dimmed at creation → seamless open animation possible
+    /// <summary>First moment we knew this window was visible (create-visible, SHOW or
+    /// foreground). Compared with the pre-cover install time by every ghost: a cover
+    /// installed after this moment would be painted over a visible window.</summary>
+    public long FirstVisibleAtMs;
     public bool Animating;
     /// <summary>True from the moment a flight hands over to its landing until the copy is
     /// finally removed. The flight counter is already clear during that gap, so anything
@@ -70,6 +74,15 @@ internal sealed class WindowRecord
     public AnimSpec? OpenSpec;  // live-tracked while the open animation flies
     public bool EverAnimated;
     public bool EverShown;
+    /// <summary>When this window last finished a landing/reveal. An existing-window ghost
+    /// is refused for 1.5s after it so a reveal's own OnForeground can never replay a
+    /// second launch animation over the window that just arrived.</summary>
+    public long LastPresentedAtMs;
+    /// <summary>True when a ghost is purely visual: the OS already activated/restored this
+    /// existing window. The landing must not touch focus or z-order for it.</summary>
+    public bool GhostPassive;
+    /// <summary>The self-expiring icon-lead card for a running ghost flight (visual only).</summary>
+    public IconLeadCard? IconLead;
     public string LastSkip = "never shown";
     public string Tag = "[|]"; // [process|class] captured at create (dead at destroy-time lookup)
     public bool Minimized;
@@ -148,6 +161,19 @@ internal sealed class WindowRecord
     /// </summary>
     public Action? FlightRelease;
 
+    /// <summary>State holder shared with the engine's completion callback; Retarget
+    /// swaps Spec/DwellRemoval/OnOwned in place so the same thumbnail and host reverse
+    /// direction without a gap.</summary>
+    public object? FlightState;
+
+    /// <summary>Bound launch was provisional (no ownership of the intent). A provisional
+    /// binding on a helper window must never release/animate the real window's cover.</summary>
+    public bool LaunchProvisional;
+
+    /// <summary>Other windows of a grouped taskbar button, brought forward together
+    /// when this window finishes its restore/activation flight.</summary>
+    public IntPtr[]? GroupPeers;
+
     /// <summary>
     /// The minimize path puts the copy UP over the window before it hides the window
     /// (see OnMinimizeStart: a copy drawn on the window it copies is invisible, and
@@ -203,6 +229,25 @@ internal sealed class WindowRecord
     public long LaunchPressSeq;
     public bool LaunchLinked;
     public IntPtr LaunchFgAtPress;
+    /// <summary>Where the bound launch came from: launch / recent-click / none.</summary>
+    public string LaunchKind = "";
+
+    /// <summary>The overlay layer this window's current flight (or landing) lives on:
+    /// a hot topmost host for minimize/restore/claimed open, a quiet normal-band host
+    /// for background opens. The landing MUST freeze and clear on this same host —
+    /// thumbnails and frozen pictures are drawn by the host that owns them.</summary>
+    public OverlayHost? FlightHost;
+    /// <summary>Set once a hot flight was demoted mid-flight on a true MovedOn.</summary>
+    public bool FlightHostDemoted;
+
+    /// <summary>The CREATE arrived when the window was already visible (create-visible):
+    /// no pre-show dim ever had a chance; kept for native-skip accounting only.</summary>
+    public bool VisibleAtCreate;
+
+    /// <summary>Created already minimized and never shown (tray hand-off helpers and
+    /// similar plumbing): ignored for dim/animation/dirty accounting.</summary>
+    public bool CreatedIconic;
+
 
     /// <summary>Pre-show dim chain: pending across retries and backoff gaps.</summary>
     public readonly DimChain DimChain = new();
@@ -214,6 +259,10 @@ internal sealed class WindowRecord
     /// <summary>Landing ownership: generation, copy and release action are addressable so
     /// a new click can reverse the hand-over instead of merely dropping it.</summary>
     public int LandingGen;
+    public long LandingStartMs;
+    public bool LandingFreezeOk;
+    public long LandingFreezeMs;
+    public string LandingFreezeHow = "";
     public IntPtr LandingThumb;
     public AnimSpec? LandingSpec;
     public Action? LandingRelease;

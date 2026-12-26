@@ -359,11 +359,23 @@ internal static class ProbeRunner
             if (lines.Count == 1) lines.Add("  (no items exposed by the shell)");
             // the SINGLE-call hit test the open path uses, exercised against the first item
             var first = TaskbarLocator.DesktopItems().FirstOrDefault();
+            var lv = TaskbarLocator.DesktopListViewHwnd();
+            lines.Add($"listview 0x{lv.ToInt64():X}");
             if (first.Rect.IsValid)
             {
-                var hit = TaskbarLocator.TryGetDesktopItemAt(first.Rect.Center, out var hr, out var hn);
-                lines.Add($"hit test at '{first.Name}' centre: "
-                          + (hit ? $"'{hn}' {hr.W:F0}x{hr.H:F0}" : "none"));
+                // Both paths with their own timings: MSAA (COM proxy, preferred) and the
+                // native ListView messages (fallback). A disagreement is a bug in one.
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var mHit = DesktopAccessible.TryGetItemAt(lv, first.Rect.Center, out var mr, out var mn, out var mWhy);
+                var mMs = sw.ElapsedMilliseconds;
+                sw.Restart();
+                var lHit = TaskbarLocator.TryGetDesktopItemAtLvm(lv, first.Rect.Center, out var lr, out var ln, out var lWhy);
+                var lMs = sw.ElapsedMilliseconds;
+                lines.Add($"hit test at '{first.Name}' centre:");
+                lines.Add($"  msaa: {(mHit ? $"'{mn}' {mr.W:F0}x{mr.H:F0}" : "miss")} ({mWhy}, {mMs}ms)");
+                lines.Add($"  lvm : {(lHit ? $"'{ln}' {lr.W:F0}x{lr.H:F0}" : "miss")} ({lWhy}, {lMs}ms)");
+                var hit = TaskbarLocator.TryGetDesktopItemAt(first.Rect.Center, out var hr, out var hn, out var why);
+                lines.Add($"  path: {(hit ? $"'{hn}' {hr.W:F0}x{hr.H:F0} via {why}" : $"none ({why})")}");
             }
         }
         catch (Exception ex)

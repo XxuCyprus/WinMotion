@@ -1,4 +1,7 @@
-﻿using System.Windows.Automation;
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows.Automation;
 
 namespace WinMotion;
 
@@ -110,22 +113,37 @@ internal static class TaskbarLocator
     /// to the right icon.
     /// </summary>
     private static int _refreshing;
+    private static long _refreshGen;
 
     public static int RefreshSnapshot()
     {
-        // two callers exist (the periodic loop and a window-open/close kick); a UIA walk
-        // is not re-entrant and doubling the traffic to Explorer would be worse than
-        // letting one pass serve both
+        // Single-flight per pass generation. Uia.Run follows a RETIRED worker (a stuck
+        // provider makes the thread retire), so the job cannot be lost with the old
+        // worker; and the generation check inside the job guarantees an obsolete pass
+        // can never overwrite a newer snapshot even though the latch is released on
+        // timeout. (Previously a retired worker left _refreshing latched forever and
+        // every later snapshot returned -1 -> all dock clicks went native.)
         if (Interlocked.CompareExchange(ref _refreshing, 1, 0) != 0) return -1;
+        var gen = Interlocked.Increment(ref _refreshGen);
         try
         {
-            return Uia.Run(RefreshSnapshotCore, -1, 1500);
+            return Uia.Run(() =>
+            {
+                if (gen != Volatile.Read(ref _refreshGen)) return -2;
+                try { return RefreshSnapshotCore(); }
+                catch (Exception ex) { Log.Debug($"taskbar snapshot pass failed: {ex.Message}"); return -1; }
+            }, -1, 1500);
         }
         finally { Interlocked.Exchange(ref _refreshing, 0); }
     }
 
     private static int RefreshSnapshotCore()
     {
+        var passSw = System.Diagnostics.Stopwatch.StartNew();
+        // The snapshot's time is when the walk STARTED: stamping it at the end opened a
+        // 120-290ms window in which a click could look fresh by timestamp while the
+        // table it uses was already being made stale by a layout event.
+        var passStartedAt = Environment.TickCount64;
         // Whole-taskbar UIA walk. The third field is the button's AutomationId
         // ("Appid: Microsoft.WindowsNotepad_8wekyb3d8bbwe!App" or, for plain Win32,
         // the executable path), which is the only identity that survives localisation.
@@ -143,25 +161,57 @@ internal static class TaskbarLocator
                 // taskbar tree holds hundreds of non-button nodes.
                 var buttonCond = new PropertyCondition(
                     AutomationElement.ControlTypeProperty, ControlType.Button);
-                foreach (AutomationElement el in root.FindAll(TreeScope.Descendants, buttonCond))
+                // Batched property cache + server-side AND filter: every el.Current.* read
+                // used to be its own cross-process call (4 per button, including every
+                // non-taskbar Button on the bar). One CacheRequest returns Name/Class/
+                // AutomationId/BoundingRectangle in a single round trip, and the class
+                // condition lets the provider skip everything that is not a taskbar button.
+                var cache = new CacheRequest();
+                cache.Add(AutomationElement.NameProperty);
+                cache.Add(AutomationElement.ClassNameProperty);
+                cache.Add(AutomationElement.AutomationIdProperty);
+                cache.Add(AutomationElement.BoundingRectangleProperty);
+                using (cache.Activate())
                 {
-                    string name, cls, autoId;
-                    System.Windows.Rect b;
+                    AutomationElementCollection? found = null;
                     try
                     {
-                        name = el.Current.Name ?? string.Empty;
-                        cls = el.Current.ClassName ?? string.Empty;
-                        autoId = el.Current.AutomationId ?? string.Empty;
-                        b = el.Current.BoundingRectangle;
+                        // Exact class as measured by --taskbar-dump on this build:
+                        // "Taskbar.TaskListButtonAutomationPeer". The fallback keeps the
+                        // Contains pass for a build that renames it.
+                        var exact = new AndCondition(buttonCond,
+                            new PropertyCondition(AutomationElement.ClassNameProperty,
+                                "Taskbar.TaskListButtonAutomationPeer"));
+                        found = root.FindAll(TreeScope.Descendants, exact);
                     }
-                    catch { continue; }
-                    if (!cls.Contains("TaskListButton", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (name.Length == 0 && autoId.Length == 0) continue;
-                    if (b.IsEmpty || b.Width <= 1) continue;
-                    // relative sanity only: 300% scaling makes a 40px logical button
-                    // 120px+ tall; the old 120px ceiling emptied the whole taskbar.
-                    if (b.Width > 1000 || b.Height > 600) continue;
-                    buttons.Add((name, new DRect(b.X, b.Y, b.Width, b.Height), NormalizeAppId(autoId)));
+                    catch { found = null; }
+                    if (found == null || found.Count == 0)
+                    {
+                        // Some builds expose a derived class name; keep the Contains pass.
+                        try { found = root.FindAll(TreeScope.Descendants, buttonCond); }
+                        catch (Exception ex) { Log.Debug($"taskbar snapshot walk failed: {ex.Message}"); continue; }
+                    }
+                    foreach (AutomationElement el in found)
+                    {
+                        string name, cls, autoId;
+                        System.Windows.Rect b;
+                        try
+                        {
+                            var c = el.Cached;
+                            name = c.Name ?? string.Empty;
+                            cls = c.ClassName ?? string.Empty;
+                            autoId = c.AutomationId ?? string.Empty;
+                            b = c.BoundingRectangle;
+                        }
+                        catch { continue; }
+                        if (!cls.Contains("TaskListButton", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (name.Length == 0 && autoId.Length == 0) continue;
+                        if (b.IsEmpty || b.Width <= 1) continue;
+                        // relative sanity only: 300% scaling makes a 40px logical button
+                        // 120px+ tall; the old 120px ceiling emptied the whole taskbar.
+                        if (b.Width > 1000 || b.Height > 600) continue;
+                        buttons.Add((name, new DRect(b.X, b.Y, b.Width, b.Height), NormalizeAppId(autoId)));
+                    }
                 }
             }
             catch (Exception ex) { Log.Debug($"taskbar snapshot walk failed: {ex.Message}"); }
@@ -179,6 +229,24 @@ internal static class TaskbarLocator
         // cannot own a taskbar button, and letting them into the score list is how a
         // pinned button was paired with an unrelated window whose title merely contained
         // the app's name.
+        // Buttons whose identity is a concrete exe path (or AUMID): a window that process
+        // identity matches MUST be a candidate even if its style fails LooksLikeAppWindow
+        // (elevated WinUI apps like 小米电脑管家 were excluded there and their taskbar
+        // button could never pair).
+        var pathAppIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var aumidButtons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in buttons)
+        {
+            if (LooksLikePath(b.AppId))
+            {
+                pathAppIds.Add(NormPath(b.AppId));
+                // AppIds such as "{6D809377-...}\MI\...\XiaomiPcManager.exe" carry a
+                // known-folder GUID prefix: the window's exe path never equals the raw
+                // string, so the expanded form must be in the admission set too.
+                pathAppIds.Add(NormPath(ExpandKnownFolderPath(b.AppId)));
+            }
+            else if (b.AppId.Length > 0) aumidButtons.Add(b.AppId);
+        }
         var windows = new List<(IntPtr Hwnd, string Title, string Process, string Display, string AppId, string Exe, bool Selectable)>(128);
         try
         {
@@ -187,10 +255,23 @@ internal static class TaskbarLocator
                 try
                 {
                     if (windows.Count >= 256) return true;
-                    if (!NativeMethods.IsWindowVisible(h) && !NativeMethods.IsIconic(h)) return true;
+                    // HIDDEN top-level windows are candidates too: an app that hides
+                    // itself (tray-only / close=hide) keeps its taskbar button, and
+                    // excluding invisible windows left that button unpaired forever so
+                    // the "show a hidden window" pre-cover path could never fire.
                     if (!WindowFilter.IsTopLevel(h) || WindowFilter.IsIgnoredClass(h)) return true;
-                    if (MotionOrchestrator.IsCloaked(h)) return true;
-                    if (!WindowFilter.LooksLikeAppWindow(h)) return true;
+                    if (NativeMethods.IsWindowVisible(h) && MotionOrchestrator.IsCloaked(h)) return true;
+                    if (!WindowFilter.LooksLikeAppWindow(h))
+                    {
+                        var exeEarly = WindowHelpers.GetExePath(h);
+                        var ident = exeEarly.Length > 0 && pathAppIds.Contains(NormPath(exeEarly));
+                        if (!ident && aumidButtons.Count > 0)
+                        {
+                            var aid = WindowHelpers.GetAppUserModelId(h);
+                            ident = aid.Length > 0 && aumidButtons.Contains(aid);
+                        }
+                        if (!ident) return true;
+                    }
                     var exStyle = NativeMethods.GetWindowLong(h, NativeMethods.GWL_EXSTYLE);
                     var owner = NativeMethods.GetWindow(h, NativeMethods.GW_OWNER);
                     if (owner != IntPtr.Zero && (exStyle & NativeMethods.WS_EX_APPWINDOW) == 0) return true;
@@ -288,10 +369,23 @@ internal static class TaskbarLocator
             paired++;
         }
 
+        // Unpaired buttons that ADVERTISE running windows are the dangerous case: the
+        // click stays native while the cover logic used to treat "no hwnd" as "launch".
+        // Report the concrete candidates (bounded: once a minute per name) so a failed
+        // pairing can be diagnosed from one session's log. --taskbar-dump shows the same
+        // table in full.
+        for (var i = 0; i < buttons.Count; i++)
+        {
+            // A grouped button (count > 1) is never bound to a single window by design:
+            // reporting it as "pair miss" only produced false alarms for VS Code/Edge.
+            if (assigned[i] != IntPtr.Zero || counts[i] <= 0 || counts[i] > 1) continue;
+            LogUnpairedButton(buttons[i].Name, buttons[i].AppId, counts[i], windows);
+        }
+
         var snap = new Button[buttons.Count];
         for (var i = 0; i < buttons.Count; i++)
             snap[i] = new Button(buttons[i].Rect, buttons[i].Name, assigned[i], counts[i], groups[i]);
-        var snapAt = Environment.TickCount64;
+        var snapAt = passStartedAt;
         _bundle = new SnapshotBundle(snap, snapAt);
 
         // the per-window rectangle cache is derived from the same data, so it can never
@@ -310,10 +404,25 @@ internal static class TaskbarLocator
                     new CacheEntry(b.Rect, expires, snapAt);
             }
         }
-        if (Uia.LastPassMs > 100)
-            Log.Info($"taskbar snapshot slow: uia pass {Uia.LastPassMs}ms, {snap.Length} button(s), {paired} paired");
+        LastPassMs = passSw.ElapsedMilliseconds;
+        // Slow-pass evidence, throttled: the old 100ms threshold fired on every single
+        // pass on this machine (287,000+ lines = 97% of the log) and rotated away the
+        // events that matter. One line per minute is enough to notice a regression.
+        if (passSw.ElapsedMilliseconds > SlowSnapshotMs && Environment.TickCount64 - _lastSlowLogAt > 60_000)
+        {
+            _lastSlowLogAt = Environment.TickCount64;
+            Log.Info($"taskbar snapshot slow: {passSw.ElapsedMilliseconds}ms, {snap.Length} button(s), {paired} paired");
+        }
         return paired;
     }
+
+    private const long SlowSnapshotMs = 150;
+    private static long _lastSlowLogAt;
+    /// <summary>Duration of the most recent completed snapshot pass (ms).</summary>
+    public static long LastPassMs;
+    /// <summary>Window the pointer was last sampled over — unused placeholder to keep
+    /// diagnostics stable; see TaskbarLocator.DumpButtons.</summary>
+    public static long LastSlowLogAt => _lastSlowLogAt;
 
     private static bool MemberMatches(string buttonAppId, string buttonName, string display, string process,
         string appId, string exe)
@@ -346,7 +455,7 @@ internal static class TaskbarLocator
         if (appId.Length > 0 && string.Equals(buttonAppId, appId, StringComparison.OrdinalIgnoreCase))
             return true;
         if (exe.Length > 0 && LooksLikePath(buttonAppId)
-            && string.Equals(NormPath(buttonAppId), NormPath(exe), StringComparison.OrdinalIgnoreCase))
+            && PathIdentityMatches(buttonAppId, exe))
             return true;
         // "应用接力" style second buttons: an opaque AppId may be the executable stem or
         // a package fragment contained in the image path.
@@ -358,6 +467,55 @@ internal static class TaskbarLocator
 
     private static string NormPath(string s)
         => s.Trim().Trim('"').Replace('/', '\\').ToLowerInvariant();
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetKnownFolderPath(ref Guid rfid, uint flags, IntPtr token, out IntPtr path);
+
+    /// <summary>Expands a known-folder GUID prefix ("{6D809377-...}\MI\...\app.exe") to
+    /// its real filesystem path; returns the input unchanged when it is not such a path.</summary>
+    internal static string ExpandKnownFolderPath(string appId)
+    {
+        if (appId.Length < 4 || appId[0] != '{') return appId;
+        var close = appId.IndexOf('}');
+        if (close <= 1) return appId;
+        try
+        {
+            var guid = new Guid(appId[1..close]);
+            var hr = SHGetKnownFolderPath(ref guid, 0, IntPtr.Zero, out var ptr);
+            if (hr != 0 || ptr == IntPtr.Zero) return appId;
+            var basePath = Marshal.PtrToStringUni(ptr) ?? "";
+            Marshal.FreeCoTaskMem(ptr);
+            if (basePath.Length == 0) return appId;
+            var rest = appId[(close + 1)..].TrimStart('\\', '/');
+            return rest.Length == 0 ? basePath : Path.Combine(basePath, rest);
+        }
+        catch { return appId; }
+    }
+
+    /// <summary>Does a path-style taskbar AppId (possibly known-folder GUID prefixed)
+    /// identify the same executable as <paramref name="windowExe"/>? Compares the expanded
+    /// full path first, then the tail after "{GUID}\" against the window path's ending —
+    /// elevated WinUI apps expose an AppId whose GUID prefix the window's exe path never
+    /// carries, which used to score 0 despite being the same executable.</summary>
+    internal static bool PathIdentityMatches(string buttonAppId, string windowExe)
+    {
+        if (buttonAppId.Length == 0 || windowExe.Length == 0) return false;
+        var exe = NormPath(windowExe);
+        var expanded = NormPath(ExpandKnownFolderPath(buttonAppId));
+        if (expanded.Length > 0 && string.Equals(expanded, exe, StringComparison.OrdinalIgnoreCase))
+            return true;
+        var tail = buttonAppId;
+        if (tail[0] == '{')
+        {
+            var close = tail.IndexOf('}');
+            if (close < 0 || close + 1 >= tail.Length) return false;
+            tail = tail[(close + 1)..].TrimStart('\\', '/');
+        }
+        var normTail = NormPath(tail).TrimStart('\\');
+        if (normTail.Length == 0) return false;
+        return string.Equals(exe, normTail, StringComparison.OrdinalIgnoreCase)
+               || exe.EndsWith("\\" + normTail, StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>The taskbar rect containing this point, if any (launch-origin clamp).</summary>
     public static bool TryGetBarRectForPoint(DPoint pt, out DRect bar)
@@ -406,6 +564,191 @@ internal static class TaskbarLocator
     /// </summary>
     public static List<(string Name, DRect Rect)> DesktopItems()
         => Uia.Run(DesktopItemsCore, new List<(string, DRect)>(), 2000);
+
+    // ---- desktop item index (cached, refreshed off the hook thread) ----------------
+    private static volatile List<(string Name, DRect Rect)> _desktopCache = new();
+    private static long _desktopCacheAt;
+    private static long _desktopCacheTriedAt;
+    private static int _desktopRefreshing;
+
+    /// <summary>Refresh the desktop item index off-thread (bounded single-flight). A
+    /// press can then be attributed to a real desktop item SYNCHRONOUSLY on the hook
+    /// thread by rectangle containment, without waiting for the async hit-test probe
+    /// (which used to decide, as a single point of failure, whether a desktop launch
+    /// got any animation at all).</summary>
+    public static void RefreshDesktopCacheAsync()
+    {
+        if (Interlocked.CompareExchange(ref _desktopRefreshing, 1, 0) != 0) return;
+        Interlocked.Exchange(ref _desktopCacheTriedAt, Environment.TickCount64);
+        _ = Task.Run(() =>
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var why = "";
+            try
+            {
+                // MSAA child enumeration: the UIA ListItem walk returns 0 items on this
+                // shell build, so the cache was permanently empty and every press had
+                // to wait for the async probe before it could even start its capture.
+                var items = new List<(string Name, DRect Rect)>();
+                var lv = DesktopListView();
+                if (DesktopAccessible.EnumerateItems(lv, out var msaa, out var msaaWhy))
+                {
+                    items = msaa;
+                    why = "msaa";
+                }
+                else
+                {
+                    why = $"msaa:{msaaWhy}";
+                    var viaUia = DesktopItems();
+                    if (viaUia.Count > 0) { items = viaUia; why = "uia"; }
+                }
+                if (items.Count > 0)
+                {
+                    _desktopCache = items;
+                    _desktopCacheAt = Environment.TickCount64;
+                }
+                Log.Info($"desktop cache items={items.Count} ms={sw.ElapsedMilliseconds} via={why}");
+            }
+            catch (Exception ex)
+            {
+                Log.Debug($"desktop cache refresh failed: {ex.Message}");
+            }
+            finally { Interlocked.Exchange(ref _desktopRefreshing, 0); }
+        });
+    }
+
+    /// <summary>Fixed 5s cadence regardless of success (a failed walk used to re-run a
+    /// high-priority UIA pass on every 1.2s idle tick because the age stayed MaxValue).</summary>
+    public static bool DesktopCacheRefreshDue
+        => _desktopCacheTriedAt == 0 || Environment.TickCount64 - _desktopCacheTriedAt > 5000;
+
+    public static long DesktopCacheAgeMs
+        => _desktopCacheAt == 0 ? long.MaxValue : Environment.TickCount64 - _desktopCacheAt;
+
+    /// <summary>Hook-thread safe: pure memory containment over the cached desktop
+    /// item list. Returns the cached item rect + name under the point.</summary>
+    public static bool TryHitDesktopCached(DPoint pt, out DRect rect, out string name)
+    {
+        var items = _desktopCache;
+        for (var i = 0; i < items.Count; i++)
+        {
+            var r = items[i].Rect;
+            if (pt.X < r.X || pt.X >= r.Right || pt.Y < r.Y || pt.Y >= r.Bottom) continue;
+            rect = r;
+            name = items[i].Name;
+            return true;
+        }
+        rect = default;
+        name = "";
+        return false;
+    }
+
+    /// <summary>Selects the desktop ListView physically under <paramref name="pt"/>
+    /// (multiple SHELLDLL_DefView hosts exist on some desktops; picking the first
+    /// found could query a hidden one not on this monitor).</summary>
+    public static IntPtr DesktopListViewAtPoint(DPoint pt)
+    {
+        try
+        {
+            var h = NativeMethods.WindowFromPoint(new NativeMethods.POINT
+            {
+                X = (int)Math.Round(pt.X),
+                Y = (int)Math.Round(pt.Y),
+            });
+            for (var i = 0; i < 12 && h != IntPtr.Zero; i++)
+            {
+                if (WindowHelpers.GetClassName(h) == "SysListView32") return h;
+                var parent = NativeMethods.GetAncestor(h, 1 /* GA_PARENT */);
+                if (parent == IntPtr.Zero || parent == h) break;
+                h = parent;
+            }
+        }
+        catch { }
+        return DesktopListViewHwnd();
+    }
+
+    // ---- learned button -> exe (from a native click that launched the app) ----------
+    private static readonly Dictionary<string, string> LearnedExe = new();
+    private static bool _learnedLoaded;
+    private static string PairingPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "WinMotion", "pairing.json");
+
+    private static void EnsureLearnedLoaded()
+    {
+        if (_learnedLoaded) return;
+        _learnedLoaded = true;
+        try
+        {
+            var path = PairingPath;
+            if (!File.Exists(path)) return;
+            var map = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path));
+            if (map == null) return;
+            foreach (var kv in map)
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    LearnedExe[kv.Key] = kv.Value;
+        }
+        catch { /* corrupt file: start empty, rewrite on next learn */ }
+    }
+
+    private static string? LearnedExeFor(string buttonName)
+    {
+        var key = ButtonStem(buttonName);
+        if (key.Length == 0) return null;
+        lock (Gate)
+        {
+            EnsureLearnedLoaded();
+            return LearnedExe.TryGetValue(key, out var exe) ? exe : null;
+        }
+    }
+
+    /// <summary>Records that clicking a button named <paramref name="buttonName"/>
+    /// brought <paramref name="exe"/> to the foreground (a native launch we could not
+    /// pair by identity). Persisted so later sessions pair it immediately.</summary>
+    public static void LearnButtonExe(string buttonName, string exe)
+    {
+        if (string.IsNullOrWhiteSpace(exe)) return;
+        var key = ButtonStem(buttonName);
+        if (key.Length == 0) return;
+        lock (Gate)
+        {
+            EnsureLearnedLoaded();
+            if (LearnedExe.TryGetValue(key, out var old)
+                && string.Equals(NormPath(old), NormPath(exe), StringComparison.OrdinalIgnoreCase))
+                return;
+            LearnedExe[key] = exe;
+            try
+            {
+                var path = PairingPath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, JsonSerializer.Serialize(LearnedExe));
+            }
+            catch { /* persistence is best effort */ }
+        }
+        Log.Debug($"taskbar pairing learned: '{key}' -> {exe}");
+    }
+
+    private static readonly Dictionary<string, long> UnpairedLoggedAt = new();
+    private static void LogUnpairedButton(string name, string appId, int advertisedCount,
+        List<(IntPtr Hwnd, string Title, string Process, string Display, string AppId, string Exe, bool Selectable)> windows)
+    {
+        var now = Environment.TickCount64;
+        lock (Gate)
+        {
+            if (UnpairedLoggedAt.TryGetValue(name, out var last) && now - last < 60_000) return;
+            UnpairedLoggedAt[name] = now;
+        }
+        var top = windows
+            .Select(w => (w, Score: ScoreMatch(name, w.Title, w.Process, w.Display, appId, w.AppId, w.Exe)))
+            .OrderByDescending(x => x.Score)
+            .ThenByDescending(x => x.w.Selectable)
+            .Take(3)
+            .Select(x => $"0x{x.w.Hwnd:X} title='{x.w.Title}' proc='{x.w.Process}' display='{x.w.Display}' "
+                         + $"exe='{x.w.Exe}' score={x.Score:F2}")
+            .ToList();
+        Log.Info($"taskbar pair miss '{name}' count={advertisedCount} appId='{appId}' "
+                 + $"candidates=[{(top.Count > 0 ? string.Join("; ", top) : "none")}]");
+    }
 
     private static List<(string Name, DRect Rect)> DesktopItemsCore()
     {
@@ -478,67 +821,212 @@ internal static class TaskbarLocator
     public static IntPtr DesktopListViewHwnd() => DesktopListView();
 
     public static bool TryGetDesktopItemAt(DPoint pt, out DRect rect, out string name)
-        => TryGetDesktopItemAt(DesktopListView(), pt, out rect, out name);
+        => TryGetDesktopItemAt(DesktopListView(), pt, out rect, out name, out _);
+
+    public static bool TryGetDesktopItemAt(DPoint pt, out DRect rect, out string name, out string reason)
+        => TryGetDesktopItemAt(DesktopListView(), pt, out rect, out name, out reason);
+
+    public static bool TryGetDesktopItemAt(IntPtr listView, DPoint pt, out DRect rect, out string name)
+        => TryGetDesktopItemAt(listView, pt, out rect, out name, out _);
 
     /// <summary>
-    /// Finds the desktop list item containing <paramref name="pt"/> inside the list view
-    /// captured at PRESS time. One FromPoint query on the single UIA STA worker — never
-    /// an enumeration of the ~80 desktop items (each BoundingRectangle read is a separate
-    /// cross-process call and lost the race against the window's first SHOW).
+    /// Finds the desktop item under <paramref name="pt"/> inside the list view captured at
+    /// PRESS time using the ListView's own messages — no UI Automation.
+    ///
+    /// UIA's point query never matched a desktop icon on this Windows build (the desktop
+    /// ListView reports 77 items via LVM_GETITEMCOUNT while FindAll(ListItem) over the same
+    /// window returns 0), so every probe missed and every desktop launch fell back to an
+    /// estimated seed with no name. The native messages are exact and O(1):
+    ///   LVM_HITTEST      — the item index under the click;
+    ///   LVM_GETITEMRECT  — the item's LVIR_ICON square (not icon+label);
+    ///   LVM_GETITEMTEXTW — the item's display name.
+    /// The two rect/text messages need a buffer in the list view's process, hence the
+    /// bounded remote allocation. Every failure returns a concrete reason for the log.
     /// </summary>
-    public static bool TryGetDesktopItemAt(IntPtr listView, DPoint pt, out DRect rect, out string name)
+    public static bool TryGetDesktopItemAt(IntPtr listView, DPoint pt, out DRect rect, out string name, out string reason)
     {
+        // MSAA proxy only: COM calls, no handle opened and no memory written in
+        // explorer.exe (the LVM fallback uses VirtualAllocEx/WriteProcessMemory in
+        // explorer — the same primitive shellcode injection uses, which AV heuristics
+        // may flag or block). LVM stays available to --desktop-dump as a reference.
+        if (DesktopAccessible.TryGetItemAt(listView, pt, out rect, out name, out var msaaWhy))
+        {
+            reason = "msaa";
+            return true;
+        }
+        rect = default;
+        name = string.Empty;
+        reason = $"msaa:{msaaWhy}";
+        return false;
+    }
+
+    /// <summary>Native ListView-message hit test (LVM_HITTEST / LVM_GETITEMRECT /
+    /// LVM_GETITEMTEXTW) with a bounded remote buffer in explorer.exe. Fallback for
+    /// MSAA; also the reference geometry --desktop-dump compares against.</summary>
+    public static bool TryGetDesktopItemAtLvm(IntPtr listView, DPoint pt, out DRect rect, out string name, out string reason)
+    {
+        rect = default;
+        name = string.Empty;
+        reason = string.Empty;
         if (listView == IntPtr.Zero || !NativeMethods.IsWindow(listView))
         {
+            reason = "no-listview";
+            return false;
+        }
+        NativeMethods.GetWindowThreadProcessId(listView, out var pid);
+        var proc = NativeMethods.OpenProcess(
+            NativeMethods.PROCESS_VM_OPERATION | NativeMethods.PROCESS_VM_READ | NativeMethods.PROCESS_VM_WRITE,
+            false, pid);
+        if (proc == IntPtr.Zero)
+        {
+            reason = $"open-process({pid})";
+            return false;
+        }
+        const int BufSize = 1024;
+        const int TextOffset = 256;
+        var remote = NativeMethods.VirtualAllocEx(proc, IntPtr.Zero, (UIntPtr)BufSize,
+            NativeMethods.MEM_COMMIT | NativeMethods.MEM_RESERVE, NativeMethods.PAGE_READWRITE);
+        if (remote == IntPtr.Zero)
+        {
+            NativeMethods.CloseHandle(proc);
+            reason = "virtual-alloc";
+            return false;
+        }
+        try
+        {
+            // 1) screen -> client, then LVM_HITTEST (LVHITTESTINFO: POINT + flags + iItem + iSubItem + iGroup)
+            var p = new NativeMethods.POINT { X = (int)Math.Round(pt.X), Y = (int)Math.Round(pt.Y) };
+            if (!NativeMethods.ScreenToClient(listView, ref p))
+            {
+                reason = "screen-to-client";
+                return false;
+            }
+            var hit = new byte[24];
+            BinaryPrimitives.WriteInt32LittleEndian(hit.AsSpan(0), p.X);
+            BinaryPrimitives.WriteInt32LittleEndian(hit.AsSpan(4), p.Y);
+            if (!WriteRemote(proc, remote, hit, out reason)) return false;
+            if (!SendMsg(listView, NativeMethods.LVM_HITTEST, IntPtr.Zero, remote, out var hitRes, 250))
+            {
+                reason = "hittest-timeout";
+                return false;
+            }
+            var index = unchecked((int)hitRes.ToInt64());
+            if (index < 0)
+            {
+                reason = $"hittest={index}";
+                return false;
+            }
+
+            // 2) LVIR_ICON square of that item (the icon itself, not the icon+label cell)
+            var rq = new byte[16];
+            BinaryPrimitives.WriteInt32LittleEndian(rq.AsSpan(0), NativeMethods.LVIR_ICON);
+            if (!WriteRemote(proc, remote, rq, out reason)) return false;
+            if (!SendMsg(listView, NativeMethods.LVM_GETITEMRECT, (IntPtr)index, remote, out var rcRes, 250)
+                || rcRes == IntPtr.Zero)
+            {
+                reason = "getitemrect-icon";
+                return false;
+            }
+            var rb = new byte[16];
+            if (!ReadRemote(proc, remote, rb, out reason)) return false;
+            var c1 = new NativeMethods.POINT
+            {
+                X = BinaryPrimitives.ReadInt32LittleEndian(rb.AsSpan(0)),
+                Y = BinaryPrimitives.ReadInt32LittleEndian(rb.AsSpan(4)),
+            };
+            var c2 = new NativeMethods.POINT
+            {
+                X = BinaryPrimitives.ReadInt32LittleEndian(rb.AsSpan(8)),
+                Y = BinaryPrimitives.ReadInt32LittleEndian(rb.AsSpan(12)),
+            };
+            if (!NativeMethods.ClientToScreen(listView, ref c1)
+                || !NativeMethods.ClientToScreen(listView, ref c2))
+            {
+                reason = "client-to-screen";
+                return false;
+            }
+            rect = new DRect(c1.X, c1.Y, c2.X - c1.X, c2.Y - c1.Y);
+            if (!rect.IsValid || rect.W < 8 || rect.H < 8)
+            {
+                reason = "icon-rect-invalid";
+                return false;
+            }
+
+            // 3) item text (best effort — a nameless item is still a valid icon rect,
+            //    but it can never match a window name or drive an activation ghost)
+            name = ReadItemText(proc, listView, remote, TextOffset, index, out var textWhy);
+            reason = name.Length > 0 ? "ok" : textWhy;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = $"exception:{ex.GetType().Name}";
             rect = default;
             name = string.Empty;
             return false;
         }
-        var r = Uia.Run(() => TryGetDesktopItemAtCore(listView, pt), (Ok: false, Rect: default(DRect), Name: string.Empty), 800);
-        rect = r.Rect;
-        name = r.Name;
-        return r.Ok;
+        finally
+        {
+            NativeMethods.VirtualFreeEx(proc, remote, UIntPtr.Zero, NativeMethods.MEM_RELEASE);
+            NativeMethods.CloseHandle(proc);
+        }
     }
 
-    private static (bool Ok, DRect Rect, string Name) TryGetDesktopItemAtCore(IntPtr listView, DPoint pt)
+    private static string ReadItemText(IntPtr proc, IntPtr listView, IntPtr remote, int textOffset,
+        int index, out string why)
     {
-        try
+        why = "";
+        // LVITEMW (x64): mask@0 iItem@4 iSubItem@8 pszText@24 cchTextMax@32.
+        // The remote block is zeroed first so the returned string is always terminated.
+        const int ItemSize = 96;
+        const int MaxChars = 192;
+        var buf = new byte[textOffset + MaxChars * 2];
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0), NativeMethods.LVIF_TEXT);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(4), index);
+        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(24), (remote + textOffset).ToInt64());
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(32), MaxChars);
+        _ = ItemSize;
+        if (!WriteRemote(proc, remote, buf, out why)) return string.Empty;
+        if (!SendMsg(listView, NativeMethods.LVM_GETITEMTEXTW, (IntPtr)index, remote, out _, 250))
         {
-            AutomationElement? list;
-            try { list = AutomationElement.FromHandle(listView); }
-            catch { return (false, default, string.Empty); }
-            if (list == null) return (false, default, string.Empty);
-            System.Windows.Rect listBounds;
-            try { listBounds = list.Current.BoundingRectangle; }
-            catch { listBounds = System.Windows.Rect.Empty; }
-            if (!listBounds.IsEmpty
-                && (pt.X < listBounds.Left || pt.X > listBounds.Right
-                    || pt.Y < listBounds.Top || pt.Y > listBounds.Bottom))
-                return (false, default, string.Empty);
-
-            AutomationElement? el;
-            try { el = AutomationElement.FromPoint(new System.Windows.Point(pt.X, pt.Y)); }
-            catch { return (false, default, string.Empty); }
-            var walker = TreeWalker.ControlViewWalker;
-            for (var i = 0; i < 8 && el != null; i++)
-            {
-                try
-                {
-                    if (el.Current.ControlType == ControlType.ListItem)
-                    {
-                        var b = el.Current.BoundingRectangle;
-                        if (b.IsEmpty || b.Width < 8 || b.Height < 8) return (false, default, string.Empty);
-                        if (pt.X < b.Left || pt.X > b.Right || pt.Y < b.Top || pt.Y > b.Bottom)
-                            return (false, default, string.Empty);
-                        return (true, new DRect(b.X, b.Y, b.Width, b.Height), el.Current.Name ?? string.Empty);
-                    }
-                    el = walker.GetParent(el);
-                }
-                catch { return (false, default, string.Empty); }
-            }
+            why = "getitemtext";
+            return string.Empty;
         }
-        catch (Exception ex) { Log.Debug($"desktop item lookup failed: {ex.Message}"); }
-        return (false, default, string.Empty);
+        var text = new byte[MaxChars * 2];
+        if (!ReadRemote(proc, remote + textOffset, text, out why)) return string.Empty;
+        var s = System.Text.Encoding.Unicode.GetString(text);
+        var nul = s.IndexOf('\0');
+        if (nul >= 0) s = s[..nul];
+        s = s.Trim();
+        if (s.Length == 0) { why = "empty-name"; return string.Empty; }
+        why = "ok";
+        return s;
+    }
+
+    private static bool SendMsg(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, out IntPtr result, uint timeoutMs)
+    {
+        result = IntPtr.Zero;
+        var ok = NativeMethods.SendMessageTimeoutW(hwnd, msg, wParam, lParam,
+            NativeMethods.SMTO_ABORTIFHUNG | NativeMethods.SMTO_NORMAL, timeoutMs, out result);
+        return ok != IntPtr.Zero;
+    }
+
+    private static bool WriteRemote(IntPtr proc, IntPtr remote, byte[] data, out string why)
+    {
+        why = "";
+        if (NativeMethods.WriteProcessMemory(proc, remote, data, data.Length, out var written)
+            && written.ToInt64() == data.Length) return true;
+        why = $"write-remote({System.Runtime.InteropServices.Marshal.GetLastWin32Error()})";
+        return false;
+    }
+
+    private static bool ReadRemote(IntPtr proc, IntPtr remote, byte[] data, out string why)
+    {
+        why = "";
+        if (NativeMethods.ReadProcessMemory(proc, remote, data, data.Length, out var read)
+            && read.ToInt64() == data.Length) return true;
+        why = $"read-remote({System.Runtime.InteropServices.Marshal.GetLastWin32Error()})";
+        return false;
     }
 
     /// <summary>
@@ -663,14 +1151,17 @@ internal static class TaskbarLocator
                 name = kv.Key;
             }
         }
-        return best >= 0.9;
+        // Accept only identity-grade matches (exact app display name or process name):
+        // the 0.9 substring score can point at a neighbour button, and flying a window to
+        // the wrong icon is worse than falling back to native.
+        return best >= 1.0;
     }
 
     /// <summary>UIA walk (slow, 30-80ms) — runs on the single STA worker.</summary>
     public static bool TryGetByUiaPublic(IntPtr hwnd, out DRect iconRect)
     {
         var r = Uia.Run(() => TryGetByUiaCore(hwnd, out var rect) ? (true, rect) : (false, default(DRect)),
-            (false, default(DRect)), 1200);
+            (false, default(DRect)), 1200, highPriority: false);
         iconRect = r.Item2;
         return r.Item1;
     }
@@ -858,7 +1349,7 @@ internal static class TaskbarLocator
     /// "微信 - 2 个运行窗口" / "Chrome - 3 running windows". Parsed without a regex:
     /// this runs for every button on every snapshot.
     /// </summary>
-    private static int ButtonWindowCount(string name)
+    public static int ButtonWindowCount(string name)
     {
         var at = name.IndexOf("个运行窗口", StringComparison.Ordinal);
         if (at < 0) at = name.IndexOf("个窗口", StringComparison.Ordinal);
@@ -911,15 +1402,23 @@ internal static class TaskbarLocator
                 || (process.Equals("explorer", StringComparison.OrdinalIgnoreCase)
                     && buttonAppId == "Microsoft.Windows.Explorer"))
                 return 1.0;
-            if (LooksLikePath(buttonAppId) && windowExe.Length > 0) return 0.0;
-            if (buttonAppId.Contains('!') && windowAppId.Length > 0) return 0.0;
-            // else: window identity unreadable → name fallback below
+            // Identity mismatch is NOT a zero: an unreadable/odd identity on a window
+            // must still be allowed to fall through to the learned-exe and name rules
+            // below (the early 0.0 veto made 小米电脑管家's exact title/process match
+            // score 0.00 and stay permanently native).
         }
         else if (buttonAppId.Length > 0 && windowAppId.Length > 0
                  && string.Equals(buttonAppId, windowAppId, StringComparison.OrdinalIgnoreCase))
         {
             return 1.0;
         }
+
+        // A button learned from a previous native click: the exe that actually came to
+        // the foreground after clicking it. Exact identity beats every name heuristic.
+        var learned = LearnedExeFor(buttonName);
+        if (learned != null && windowExe.Length > 0
+            && string.Equals(NormPath(learned), NormPath(windowExe), StringComparison.OrdinalIgnoreCase))
+            return 1.0;
 
         var stem = ButtonStem(buttonName);
         if (stem.Length == 0) return 0.0;

@@ -87,6 +87,7 @@ internal static partial class NativeMethods
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
 
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr hWnd);
     public const uint GW_OWNER = 4;
 
     [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
@@ -111,13 +112,18 @@ internal static partial class NativeMethods
 
     public static long GetWindowLong(IntPtr hWnd, int nIndex) => GetWindowLongPtr64(hWnd, nIndex).ToInt64();
     public static IntPtr SetWindowLong(IntPtr hWnd, int nIndex, long value) => SetWindowLongPtr64(hWnd, nIndex, new IntPtr(value));
+    public static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr value) => SetWindowLongPtr64(hWnd, nIndex, value);
 
     public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
+    public const int GWLP_HWNDPARENT = -8;
 
     public const long WS_CHILD = 0x40000000L;
     public const long WS_POPUP = unchecked((long)0x80000000L);
     public const long WS_CAPTION = 0x00C00000L;
+    public const long WS_MINIMIZE = 0x20000000L;
+    public const long WS_MINIMIZEBOX = 0x00020000L;
+    public const long WS_SYSMENU = 0x00080000L;
     public const long WS_THICKFRAME = 0x00040000L;
     public const long WS_VISIBLE = 0x10000000L;
     public const long WS_EX_TOOLWINDOW = 0x00000080L;
@@ -312,7 +318,7 @@ internal static partial class NativeMethods
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string lpszClass, string? lpszWindow);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -327,10 +333,12 @@ internal static partial class NativeMethods
 
     public const uint GW_HWNDPREV = 3;
     public const uint GW_HWNDNEXT = 2;
+    public const uint GW_HWNDFIRST = 0;
 
     public static readonly IntPtr HWND_TOPMOST = new(-1);
     public static readonly IntPtr HWND_TOP = IntPtr.Zero;
     public static readonly IntPtr HWND_BOTTOM = new(1);
+    public static readonly IntPtr HWND_NOTOPMOST = new(-2);
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_NOSIZE = 0x0001;
@@ -353,6 +361,8 @@ internal static partial class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr hWnd);
 
     /// <summary>
     /// Shares this thread's input state with another thread, which is the only reliable
@@ -512,7 +522,11 @@ internal static partial class NativeMethods
     public const int SM_CXDRAG = 68;
     public const int SM_CYDRAG = 69;
 
+    public const int SM_CXICON = 11;
+    public const int SM_CYICON = 12;
+
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
 
     // ---------- Virtual screen bounds ----------
     // GetSystemMetrics(SM_*VIRTUALSCREEN) is virtualised for DPI-aware processes and
@@ -640,4 +654,43 @@ internal static partial class NativeMethods
 
     [DllImport("ole32.dll")]
     public static extern int PropVariantClear(ref PROPVARIANT pvar);
+
+    // ---------- Desktop ListView probe / remote buffers ----------
+
+    [DllImport("user32.dll")]
+    public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr VirtualAllocEx(IntPtr hProcess, IntPtr lpAddress,
+        UIntPtr dwSize, uint flAllocationType, uint flProtect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool VirtualFreeEx(IntPtr hProcess, IntPtr lpAddress,
+        UIntPtr dwSize, uint dwFreeType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool WriteProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress,
+        [In] byte[] lpBuffer, int nSize, out IntPtr lpNumberOfBytesWritten);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress,
+        [Out] byte[] lpBuffer, int nSize, out IntPtr lpNumberOfBytesRead);
+
+    public const uint PROCESS_VM_OPERATION = 0x0008;
+    public const uint PROCESS_VM_READ = 0x0010;
+    public const uint PROCESS_VM_WRITE = 0x0020;
+    public const uint MEM_COMMIT = 0x1000;
+    public const uint MEM_RESERVE = 0x2000;
+    public const uint PAGE_READWRITE = 0x04;
+    public const uint MEM_RELEASE = 0x8000;
+
+    public const uint LVM_HITTEST = 0x1012;
+    public const uint LVM_GETITEMRECT = 0x100E;
+    public const uint LVM_GETITEMTEXTW = 0x1073;
+    public const int LVIR_BOUNDS = 0;
+    public const int LVIR_ICON = 1;
+    public const uint LVIF_TEXT = 0x0001;
 }

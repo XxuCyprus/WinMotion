@@ -16,12 +16,16 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
-    [string]$ProcessName = 'WinMotionDemo'
+    [string]$ProcessName = 'WinMotionDemo',
+    # Never kill or replace a user's running instance unless asked to release it.
+    [switch]$QuitRunning
 )
 
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
-$exeDir = Join-Path $repo 'src\WinMotion\bin\Release\net10.0-windows'
+$project = Join-Path $repo 'src\WinMotion\WinMotion.csproj'
+# Private harness output: never rebuild over the deployed bin\Release binaries.
+$exeDir = Join-Path $repo 'artifacts\e2e'
 $exe = Join-Path $exeDir 'WinMotion.exe'
 $demo = Join-Path $exeDir "$ProcessName.exe"
 $probe = Join-Path $repo 'tools\ClickProbe\bin\Release\net10.0-windows\ClickProbe.exe'
@@ -45,21 +49,35 @@ if (-not (Test-Path -LiteralPath $dotnet)) { $dotnet = 'dotnet' }
 
 if (-not $SkipBuild) {
     Push-Location $repo
-    & $dotnet build 'src\WinMotion\WinMotion.csproj' -c Release -v q --nologo | Out-Null
+    & $dotnet build $project -c Release -o $exeDir -v q --nologo | Out-Null
     if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Output 'MIN-FAIL: build failed'; exit 2 }
     Pop-Location
 }
 
-& $exe --quit 2>$null | Out-Null
-for ($i = 0; $i -lt 40; $i++) {
-    if (-not (Get-Process WinMotion -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 100
-}
 if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
-    Write-Output 'MIN-INVALID: a WinMotion instance is running and did not exit'
-    exit 2
+    if (-not $QuitRunning) {
+        Write-Output 'MIN-INVALID: a WinMotion instance is already running — pass -QuitRunning to ask it to exit'
+        exit 2
+    }
+    & $exe --quit 2>$null | Out-Null
+    for ($i = 0; $i -lt 40; $i++) {
+        if (-not (Get-Process WinMotion -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
+        Write-Output 'MIN-INVALID: a WinMotion instance is running and did not exit'
+        exit 2
+    }
 }
 
+if (-not (Test-Path $exe)) { Write-Output "MIN-INVALID: missing $exe"; exit 2 }
+$declared = ([xml](Get-Content $project -Raw)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+$actual = (Get-Item $exe).VersionInfo.ProductVersion
+Write-Output "under test: $exe  version=$actual  csproj=$declared"
+if ($declared -and ($actual -notlike "$declared*")) {
+    Write-Output "MIN-INVALID: binary version '$actual' does not match csproj '$declared'"
+    exit 2
+}
 if (-not (Test-Path $log)) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
 $mark = if (Test-Path $log) { (Get-Item $log).Length } else { 0 }
 

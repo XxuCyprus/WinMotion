@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     End-to-end proof of the dock-click restore: minimize a real window, click its REAL
@@ -45,7 +45,9 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
-$exeDir = Join-Path $repo 'src\WinMotion\bin\Release\net10.0-windows'
+$project = Join-Path $repo 'src\WinMotion\WinMotion.csproj'
+# Private harness output: never rebuild over the deployed bin\Release binaries.
+$exeDir = Join-Path $repo 'artifacts\e2e'
 $exe = Join-Path $exeDir 'WinMotion.exe'
 $demo = Join-Path $exeDir "$ProcessName.exe"
 $probe = Join-Path $repo 'tools\ClickProbe\bin\Release\net10.0-windows\ClickProbe.exe'
@@ -69,7 +71,7 @@ if (-not (Test-Path -LiteralPath $dotnet)) { $dotnet = 'dotnet' }
 
 if (-not $SkipBuild) {
     Push-Location $repo
-    & $dotnet build 'src\WinMotion\WinMotion.csproj' -c Release -v q --nologo | Out-Null
+    & $dotnet build $project -c Release -o $exeDir -v q --nologo | Out-Null
     if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Output 'E2E-INVALID: the app did not build'; exit 2 }
     & $dotnet build 'tools\ClickProbe\ClickProbe.csproj' -c Release -v q --nologo | Out-Null
     if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Output 'E2E-INVALID: ClickProbe did not build'; exit 2 }
@@ -94,6 +96,14 @@ if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
     }
 }
 
+if (-not (Test-Path $exe)) { Write-Output "E2E-INVALID: missing $exe"; exit 2 }
+$declared = ([xml](Get-Content $project -Raw)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+$actual = (Get-Item $exe).VersionInfo.ProductVersion
+Write-Output "under test: $exe  version=$actual  csproj=$declared"
+if ($declared -and ($actual -notlike "$declared*")) {
+    Write-Output "E2E-INVALID: binary version '$actual' does not match csproj '$declared'"
+    exit 2
+}
 if (-not (Test-Path $log)) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
 $mark = if (Test-Path $log) { (Get-Item $log).Length } else { 0 }
 

@@ -96,6 +96,10 @@ internal sealed class ClickTracker : IDisposable
     /// <summary>Tick of the last WM_LBUTTONDOWN the hook actually delivered — logged only.
     /// Liveness is decided by the press SEQUENCE (see ClickLiveness), never by this time.</summary>
     private int _lastHookPressTick = Environment.TickCount;
+    /// <summary>0 until the first hook press: the sampler treats a tick near "now" as
+    /// evidence for the CURRENT press, so seeding this with the startup clock let the
+    /// first press of the session look seen even when the hook never delivered it.</summary>
+    private long _hookPressTick64;
     private long _hookPressSeq;
     private readonly ClickLiveness _liveness = new();
     private readonly object _restartGate = new();
@@ -172,13 +176,15 @@ internal sealed class ClickTracker : IDisposable
                 Thread.Sleep(25);
                 if (_disposed) break;
                 var down = (NativeMethods.GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                var now = Environment.TickCount;
+                var now = Environment.TickCount64;
                 var seq = Volatile.Read(ref _hookPressSeq);
-                if (!_liveness.Observe(down, now, seq)) continue;
+                var pressTick = Volatile.Read(ref _hookPressTick64);
+                if (!_liveness.Observe(down, now, seq, pressTick)) continue;
                 if (_suspended) continue;
                 Interlocked.Increment(ref _rearmCount);
-                Log.Info($"click tracker: physical press held/seen with no hook event "
-                         + $"(hookSeq={seq} lastHookPress={now - Volatile.Read(ref _lastHookPressTick)}ms ago) — re-arming");
+                Log.Info($"click tracker: press not seen by hook, released — re-arming once "
+                         + $"(heldMs={_liveness.HeldMs} hookSeq={seq} downSeq={_liveness.DownHookSeq} "
+                         + $"hookPressAge={(pressTick > 0 ? now - pressTick : -1)}ms lastHookPress={Environment.TickCount - Volatile.Read(ref _lastHookPressTick)}ms ago)");
                 try { RestartHook(); }
                 catch (Exception ex) { Log.Error($"click tracker: re-arm failed: {ex.Message}"); }
             }
@@ -188,10 +194,14 @@ internal sealed class ClickTracker : IDisposable
 
     private void HookThread()
     {
-        var myGen = Interlocked.Increment(ref _generation);
+        // A failed install must NOT publish a new generation or clear _hook: the old hook
+        // is still serving events, and bumping the generation made its Proc pass every
+        // press through permanently (silent loss of all clicks). The new generation is
+        // published ONLY after SetWindowsHookEx succeeds.
+        var prevGen = Interlocked.Read(ref _generation);
+        var myGen = prevGen + 1;
         _threadId = NativeMethods.GetCurrentThreadId();
         NativeMethods.LowLevelMouseProc proc = (nCode, wParam, lParam) => Proc(nCode, wParam, lParam, myGen);
-        _proc = proc;
         // Keep the current and previous delegate alive: a replacement thread may publish
         // a new one while the old hook is still installed; trimming all older roots keeps
         // the list bounded while never freeing a delegate the OS may still call.
@@ -201,21 +211,25 @@ internal sealed class ClickTracker : IDisposable
             while (_roots.Count > 2) _roots.RemoveAt(0);
         }
         var hook = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, proc, IntPtr.Zero, 0);
-        lock (_gate) _hook = hook;
         if (hook == IntPtr.Zero)
         {
             var err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-            Log.Error($"click tracker hook install failed (err={err}) — retrying with backoff");
+            Log.Error($"click tracker hook install failed (err={err}) — old hook (if any) left serving; retrying with backoff");
             _consecutiveInstallFailures++;
             var delay = _consecutiveInstallFailures switch { 1 => 1000, 2 => 2000, 3 => 5000, _ => 10000 };
-            lock (_gate) { _thread = null; }
-            _threadId = 0;
+            lock (_gate) { _thread = null; if (_threadId == NativeMethods.GetCurrentThreadId()) _threadId = 0; }
             if (!_disposed)
             {
                 try { System.Threading.Thread.Sleep(delay); } catch { }
                 Start();
             }
             return;
+        }
+        lock (_gate)
+        {
+            _hook = hook;
+            _proc = proc;
+            Interlocked.Exchange(ref _generation, myGen);
         }
         _consecutiveInstallFailures = 0;
         Log.Debug($"click tracker hook: true");
@@ -443,7 +457,10 @@ internal sealed class ClickTracker : IDisposable
                 }
                 var dx = mv.pt.X - _lastMovePt.X;
                 var dy = mv.pt.Y - _lastMovePt.Y;
-                var nowTick = Environment.TickCount;
+                // The event's own timestamp (ms since boot), not the time we got around
+                // to the callback: a busy hook thread delayed 10-16ms and every gap was
+                // measured against that lag.
+                var nowTick = mv.time != 0 ? unchecked((int)mv.time) : Environment.TickCount;
                 if ((dx * dx + dy * dy >= 4 || nowTick - _lastMoveTick >= 40) && nowTick - _lastMoveTick >= 12)
                 {
                     _lastMovePt = mv.pt;
@@ -485,15 +502,12 @@ internal sealed class ClickTracker : IDisposable
                 }
                 if (Environment.TickCount - _pressDownTick > PressMaxHoldMs)
                 {
-                    // The release we owed never arrived, so this up belongs to a DIFFERENT
-                    // gesture — one whose press we never saw. Swallowing it would leave
-                    // Explorer holding half a gesture and fire an animation for a click
-                    // that was not ours. Let it through and forget the debt.
-                    _pressOwned = false;
-                    _pressDragged = false;
-                    Log.Debug($"hook: release {Environment.TickCount - _pressDownTick}ms after our press "
-                              + "— that gesture is over, passing this one through");
-                    return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+                    // A long hold on a button we swallowed: the press was consumed and
+                    // Explorer never saw it, so passing this release through dropped the
+                    // whole click (nothing toggled, no animation). Honour the owned
+                    // gesture exactly like a normal release — the press debt is ours.
+                    Log.Info($"hook: release {Environment.TickCount - _pressDownTick}ms after our press "
+                             + "— honouring the owned gesture");
                 }
                 _pressOwned = false;
                 var up = System.Runtime.InteropServices.Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
@@ -521,7 +535,7 @@ internal sealed class ClickTracker : IDisposable
                 lock (_gate)
                 {
                     _lastClick = info.pt;
-                    _lastClickTick = Environment.TickCount;
+                    _lastClickTick = info.time != 0 ? unchecked((int)info.time) : Environment.TickCount;
                 }
                 // outside the lock (a handler that touches the tracker must not deadlock)
                 // and wrapped: the hook is the one place where an exception would take
@@ -541,15 +555,16 @@ internal sealed class ClickTracker : IDisposable
                     _pressDragged = false;
                     _dragStrikes = 0;
                     _pressOwned = false;
-                    // ONLY our own injected events are ignored. Not "injected" — that flag
-                    // is set for every synthetic input from every process, including the
-                    // E2E harness, which is how a generation of tests silently exercised
-                    // the native path instead of this code.
+                    // Every LDN is liveness evidence, including our own injected hand-off
+                    // events (ReplayMarker): otherwise injected presses during E2E/restore
+                    // make the sampler believe the hook missed a physical press. Only the
+                    // owned-gesture handling below ignores ReplayMarker.
+                    Interlocked.Increment(ref _hookPressSeq);
+                    Volatile.Write(ref _lastHookPressTick, Environment.TickCount);
+                    Volatile.Write(ref _hookPressTick64, Environment.TickCount64);
                     if (info.dwExtraInfo != NativeMethods.ReplayMarker)
                     {
-                        Interlocked.Increment(ref _hookPressSeq);
                         Log.Debug($"hook: saw LDN at ({info.pt.X},{info.pt.Y})");
-                        Volatile.Write(ref _lastHookPressTick, Environment.TickCount);
                         _pressX = info.pt.X;
                         _pressY = info.pt.Y;
                         var handler = PressStarted;
@@ -562,7 +577,7 @@ internal sealed class ClickTracker : IDisposable
                         if (own)
                         {
                             _pressOwned = true;
-                            _pressDownTick = Environment.TickCount;
+                            _pressDownTick = info.time != 0 ? unchecked((int)info.time) : Environment.TickCount;
                             return new IntPtr(1);   // swallow: we owe the user this gesture
                         }
                     }

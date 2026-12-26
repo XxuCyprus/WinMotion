@@ -1,4 +1,4 @@
-﻿using System.Drawing.Drawing2D;
+using System.Drawing.Drawing2D;
 
 namespace WinMotion;
 
@@ -11,9 +11,15 @@ internal sealed class TrayHost : ApplicationContext
     private readonly Icon _trayIcon;
     private readonly IntPtr _trayIconHandle;
     private SettingsForm? _settingsForm;
+    private readonly SynchronizationContext? _ui;
 
     public TrayHost()
     {
+        // Captured before the watcher starts. Faulted fires on the watcher thread; the old
+        // code looked for Application.OpenForms[0], which is empty in the normal tray-only
+        // session, so the "event hooks stopped" balloon was silently dropped exactly when
+        // it mattered.
+        _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _settings = AppSettings.Load();
 
         _orchestrator = new MotionOrchestrator(_settings);
@@ -22,8 +28,7 @@ internal sealed class TrayHost : ApplicationContext
         {
             try
             {
-                var form = Application.OpenForms.Count > 0 ? Application.OpenForms[0] : null;
-                form?.BeginInvoke(() =>
+                void ShowBalloon()
                 {
                     try
                     {
@@ -32,7 +37,13 @@ internal sealed class TrayHost : ApplicationContext
                             ToolTipIcon.Warning);
                     }
                     catch { /* tray gone */ }
-                });
+                }
+                if (_ui != null) _ui.Post(_ => ShowBalloon(), null);
+                else
+                {
+                    var form = Application.OpenForms.Count > 0 ? Application.OpenForms[0] : null;
+                    if (form != null) form.BeginInvoke(ShowBalloon);
+                }
             }
             catch { /* tray not created yet */ }
         };
@@ -73,16 +84,29 @@ internal sealed class TrayHost : ApplicationContext
             var path = _orchestrator.ExportDiagnostics();
             try
             {
-                _tray.ShowBalloonTip(4000, "诊断摘要已导出", path, ToolTipIcon.Info);
+                if (path != null)
+                    _tray.ShowBalloonTip(4000, "诊断摘要已导出", path, ToolTipIcon.Info);
+                else
+                    _tray.ShowBalloonTip(4000, "导出诊断摘要失败",
+                        "无法写入诊断文件，详情见日志。", ToolTipIcon.Warning);
             }
             catch { /* tray gone */ }
         });
         var miAutostart = new ToolStripMenuItem("开机自启") { Checked = Autostart.IsEnabled() };
         miAutostart.Click += (_, _) =>
         {
-            var on = !Autostart.IsEnabled();
-            Autostart.SetEnabled(on);
-            miAutostart.Checked = on;
+            var want = !Autostart.IsEnabled();
+            if (!Autostart.TrySetEnabled(want, out var why))
+            {
+                miAutostart.Checked = Autostart.IsEnabled();
+                try
+                {
+                    _tray.ShowBalloonTip(4000, "无法修改开机自启", why, ToolTipIcon.Warning);
+                }
+                catch { /* tray gone */ }
+                return;
+            }
+            miAutostart.Checked = Autostart.IsEnabled();
         };
 
         var miExit = new ToolStripMenuItem("退出", null, (_, _) =>
@@ -128,6 +152,14 @@ internal sealed class TrayHost : ApplicationContext
         // user deliberately deletes it, the tray menu's "创建桌面快捷方式" recreates it)
         Shortcut.EnsureOnFirstRun(_settings);
 
+        var startupTab = -1;
+        foreach (var a in Environment.GetCommandLineArgs())
+        {
+            const string flag = "--settings-tab=";
+            if (a.StartsWith(flag, StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(a[flag.Length..], out var t) && t is >= 0 and <= 2)
+                startupTab = t;
+        }
         if (Environment.GetCommandLineArgs().Contains("--settings"))
         {
             // handy for screenshots and for "open settings" shortcuts; must run after
@@ -137,17 +169,23 @@ internal sealed class TrayHost : ApplicationContext
             {
                 open.Stop();
                 open.Dispose();
-                ShowSettings();
+                ShowSettings(startupTab);
             };
             open.Start();
         }
     }
 
-    private void ShowSettings()
+    private void ShowSettings(int tab = -1)
     {
         if (_settingsForm is { IsDisposed: false })
         {
+            if (tab is >= 0 and <= 2) _settingsForm.SelectTab(tab);
+            if (_settingsForm.WindowState == FormWindowState.Minimized)
+                _settingsForm.WindowState = FormWindowState.Normal;
+            _settingsForm.Show();
             _settingsForm.Activate();
+            _settingsForm.TopMost = true;
+            _settingsForm.TopMost = false;
             _settingsForm.BringToFront();
             return;
         }
@@ -155,7 +193,7 @@ internal sealed class TrayHost : ApplicationContext
         // menu item that was just clicked) at exactly this moment. Read BEFORE the
         // window is created — by the time it is shown the pointer may have moved.
         var origin = Cursor.Position;
-        _settingsForm = new SettingsForm(_settings, _orchestrator, origin);
+        _settingsForm = new SettingsForm(_settings, _orchestrator, origin, tab);
         _settingsForm.Show();
         // Show() alone does not take the foreground from another app's window: the page
         // could open behind a maximised browser and look like "nothing happened". The

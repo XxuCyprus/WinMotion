@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 
 namespace WinMotion;
 
@@ -77,7 +77,12 @@ internal sealed class MotionOrchestrator : IDisposable
     private readonly ConcurrentDictionary<IntPtr, WindowRecord> _records = new();
     /// <summary>Flights currently holding a DWM thumbnail on the overlay; the overlay
     /// hides itself the moment this drops to zero (see BeginFlight/EndFlight).</summary>
-    private int _flights;
+    private readonly object _hostGate = new();
+    private readonly Dictionary<OverlayHost, int> _hostFlights = new();
+    /// <summary>Hot host that passed the startup self-test (visible and topmost). All hot
+    /// flights share this one host — a second host was observed never to rise above the
+    /// foreground at all, which silently hid every flight that picked it.</summary>
+    private OverlayHost? _workingHot;
     private System.Windows.Forms.Timer? _watchdog;
     private bool _disposed;
     /// <summary>
@@ -144,6 +149,7 @@ internal sealed class MotionOrchestrator : IDisposable
         _watcher.Faulted += msg =>
         {
             Log.Error($"watcher faulted: {msg}");
+            try { RestoreTaskbarPreviewPopups(false); } catch { /* best effort */ }
             try { Faulted?.Invoke(msg); } catch { /* tray may be gone */ }
         };
 
@@ -196,6 +202,119 @@ internal sealed class MotionOrchestrator : IDisposable
         catch (Exception ex) { Log.Debug($"startup inventory failed: {ex.Message}"); }
     }
 
+    /// <summary>Watcher thread, once the loop is running. Each hot host gets an immediate
+    /// visible+topmost check and a queued second check on the next message-loop turn; only
+    /// a host that passes both becomes the working hot layer. The diagnostics include
+    /// hung state, rectangle, owner and z-order rank so a silent layer failure is visible
+    /// in the startup log.</summary>
+    private void RunHostSelfTest()
+    {
+        var hosts = new List<OverlayHost>();
+        foreach (var h in _watcher.HotHosts)
+            if (h != null && !hosts.Contains(h)) hosts.Add(h);
+        var pending = hosts.Count;
+        if (pending == 0)
+        {
+            var fallback = _watcher.Host;
+            if (fallback == null) return;
+            _workingHot = fallback;
+            Guardian.Register(fallback.Handle, _watcher.Clicks);
+            return;
+        }
+
+        void Finish()
+        {
+            if (pending > 0) return;
+            if (_workingHot == null)
+            {
+                _workingHot = _watcher.Host!;
+                Log.Info($"host self-test: no hot host passed both checks — falling back to 0x{_workingHot.Handle.ToInt64():X}");
+            }
+            Guardian.Register(_workingHot.Handle, _watcher.Clicks);
+            Log.Info($"host self-test: working hot=0x{_workingHot.Handle.ToInt64():X}");
+        }
+
+        foreach (var h in hosts)
+        {
+            try
+            {
+                h.ShowForFlight(IntPtr.Zero, claimed: true);
+                var visible = NativeMethods.IsWindowVisible(h.Handle);
+                var top = OverlayHost.IsTopmost(h.Handle);
+                var ok = visible && top;
+                if (!ok)
+                {
+                    Log.Info($"host self-test 0x{h.Handle.ToInt64():X} stage=immediate visible={visible} "
+                             + $"topmost={top} result=fail {HostDiagnostics(h)}");
+                    try { h.ParkIdle(); } catch { }
+                    pending--;
+                    Finish();
+                    continue;
+                }
+                var host = h;
+                if (!host.BeginOnHost(() =>
+                    {
+                        try
+                        {
+                            var vis2 = NativeMethods.IsWindowVisible(host.Handle);
+                            var top2 = OverlayHost.IsTopmost(host.Handle);
+                            var ok2 = vis2 && top2;
+                            Log.Info($"host self-test 0x{host.Handle.ToInt64():X} stage=recheck "
+                                     + $"immediateVisible={visible} immediateTopmost={top} visible={vis2} topmost={top2} "
+                                     + $"result={(ok2 ? "pass" : "fail")} {HostDiagnostics(host)}");
+                            if (ok2 && _workingHot == null)
+                            {
+                                _workingHot = host;
+                                Guardian.Register(host.Handle, _watcher.Clicks);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Info($"host self-test 0x{host.Handle.ToInt64():X} stage=recheck failed: {ex.Message}");
+                        }
+                        finally
+                        {
+                            try { host.ParkIdle(); } catch { }
+                            pending--;
+                            Finish();
+                        }
+                    }))
+                {
+                    Log.Info($"host self-test 0x{h.Handle.ToInt64():X} stage=recheck queue-failed {HostDiagnostics(h)}");
+                    try { h.ParkIdle(); } catch { }
+                    pending--;
+                    Finish();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Info($"host self-test 0x{h.Handle.ToInt64():X} failed: {ex.Message} {HostDiagnostics(h)}");
+                try { h.ParkIdle(); } catch { }
+                pending--;
+                Finish();
+            }
+        }
+    }
+
+    private static string HostDiagnostics(OverlayHost h)
+    {
+        var hwnd = h.Handle;
+        var hung = NativeMethods.IsHungAppWindow(hwnd);
+        var hasRect = NativeMethods.GetWindowRect(hwnd, out var r);
+        var owner = NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER);
+        var z = -1;
+        var cur = NativeMethods.GetTopWindow(IntPtr.Zero);
+        for (var i = 0; i < 4096 && cur != IntPtr.Zero; i++)
+        {
+            if (cur == hwnd) { z = i; break; }
+            cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDNEXT);
+        }
+        var fg = NativeMethods.GetForegroundWindow();
+        var rect = hasRect ? $"({r.Left},{r.Top} {r.Right - r.Left}x{r.Bottom - r.Top})" : "invalid";
+        return $"hung={hung} rect={rect} owner=0x{owner.ToInt64():X} z={z} "
+               + $"aboveFg={OverlayHost.HostAboveForeground(h, fg)}";
+    }
+
     private void OnWatcherReady()
     {
         // watcher thread
@@ -211,13 +330,23 @@ internal sealed class MotionOrchestrator : IDisposable
         }
         catch { /* identity read is best effort */ }
         WindowDimmer.ActiveProbe = h => _records.TryGetValue(h, out var r) && (r.Animating || r.Landing);
+        // Start the DXGI desktop-duplication sampler now so its first frame is ready
+        // long before the first pre-press snapshot or landing freeze needs it.
+        DesktopFrameSource.EnsureStarted();
+        // Attach the engine first so the hot-host self-test runs with the full watcher
+        // message loop available for its second (queued) stage.
         _engine.Attach(_watcher.Host!);
         _watcher.Host!.Reposition();
-        // the guardian needs the overlay handle (async-hide it on a stall) and the
+        foreach (var h in _watcher.HotHosts) if (!ReferenceEquals(h, _watcher.Host)) { h.Reposition(); h.DisplayChanged += OnDisplayChanged; }
+        _watcher.QuietHost?.Reposition();
+        _watcher.ParkHost?.Reposition();
+        // the guardian needs a working overlay handle (async-hide it on a stall) and the
         // click hook (unhook it, freeing the system mouse) — never a lock we hold
-        Guardian.Register(_watcher.Host.Handle, _watcher.Clicks);
+        Guardian.Register((_workingHot ?? _watcher.Host!).Handle, _watcher.Clicks);
         Guardian.Touch();
+        RunHostSelfTest();
         _watcher.Host.DisplayChanged += OnDisplayChanged;
+        _watcher.QuietHost?.DisplayChanged += OnDisplayChanged;
         _watcher.Handlers.Foreground += OnForeground;
         _watcher.Handlers.MinimizeStart += OnMinimizeStart;
         _watcher.Handlers.MinimizeEnd += OnMinimizeEnd;
@@ -379,8 +508,49 @@ internal sealed class MotionOrchestrator : IDisposable
         var bounds = NativeMethods.GetVirtualScreenBounds();
         _engine.SetVirtualOrigin((int)bounds.X, (int)bounds.Y);
         _watcher.Host!.Reposition();
+        foreach (var h in _watcher.HotHosts) if (!ReferenceEquals(h, _watcher.Host)) h.Reposition();
+        _watcher.QuietHost?.Reposition();
         _watcher.ParkHost?.Reposition();
-        Log.Info($"display topology changed; overlay re-anchored to {bounds.X:F0},{bounds.Y:F0} {bounds.W:F0}x{bounds.H:F0}");
+        Log.Info($"display topology changed; overlays re-anchored to {bounds.X:F0},{bounds.Y:F0} {bounds.W:F0}x{bounds.H:F0}");
+    }
+
+    private IEnumerable<OverlayHost> AllHosts()
+    {
+        if (_watcher.Host is { } h0) yield return h0;
+        foreach (var h in _watcher.HotHosts) if (!ReferenceEquals(h, _watcher.Host)) yield return h;
+        if (_watcher.QuietHost is { } q) yield return q;
+        if (_watcher.ParkHost is { } p) yield return p;
+    }
+
+    /// <summary>Clears a window's frozen cover on EVERY layer — used by teardown and
+    /// interruption paths where the landing's original host may already have changed.</summary>
+    private void ClearFreezeAllHosts(IntPtr hwnd)
+    {
+        foreach (var h in AllHosts())
+        {
+            try { h.ClearGhost(hwnd); h.ClearFreeze(hwnd); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    /// <summary>Drops every visual cover a record owns on EVERY layer and resets the
+    /// landing-freeze bookkeeping in one place, so a cancelled ghost/hide path cannot
+    /// leave stale "ghost-snapshot" labels behind.</summary>
+    private void DropVisualCover(WindowRecord rec)
+    {
+        ClearFreezeAllHosts(rec.Hwnd);
+        rec.LandingFreezeOk = false;
+        rec.LandingFreezeHow = "";
+        rec.LandingFreezeMs = 0;
+        rec.GhostPassive = false;
+        DropIconLead(rec);
+    }
+
+    private static void DropIconLead(WindowRecord rec)
+    {
+        var lead = rec.IconLead;
+        rec.IconLead = null;
+        if (lead == null) return;
+        try { if (!lead.IsDisposed) lead.Dispose(); } catch { }
     }
 
     // ------------------------------------------------------------------ events
@@ -392,6 +562,21 @@ internal sealed class MotionOrchestrator : IDisposable
         if (!IsCandidate(hwnd))
         {
             Log.Debug($"create skip 0x{hwnd:X}: not a candidate window");
+            return;
+        }
+
+        // A window created ICONIC and never shown (MiSmartShareHandoff and similar tray
+        // plumbing create one every few minutes) is not an appearance: no dim chain, no
+        // layout-dirty, no snapshot kick, no SHOW-time log. Remember that it exists so
+        // its SHOW / MINIMIZE events are recognised and dropped quietly.
+        if ((NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_STYLE) & NativeMethods.WS_MINIMIZE) != 0
+            && !NativeMethods.IsWindowVisible(hwnd))
+        {
+            var iconic = GetOrAddRecord(hwnd);
+            iconic.CreatedIconic = true;
+            iconic.Tag = $"[{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}]";
+            iconic.LastSkip = "created-iconic-ignored";
+            Interlocked.Increment(ref _createdIconicIgnored);
             return;
         }
 
@@ -410,19 +595,29 @@ internal sealed class MotionOrchestrator : IDisposable
         // nothing to gain from it, so the whole handler is a no-op.
         if (NativeMethods.IsWindowVisible(hwnd) && !IsCloaked(hwnd))
         {
-            // Keep a record so the SHOW that follows can still take the window over —
-            // GetOrAddRecord never touches an existing record, so a flight that is
-            // already in the air is left completely alone.
+            // create-visible: no pre-show dim could ever hide this window. Record it so
+            // later gestures can still work, bind the launch by the CREATE EVENT time and
+            // flag it so native-skip accounting names "create-visible" explicitly.
             var late = GetOrAddRecord(hwnd);
+            if (string.IsNullOrEmpty(late.Tag) || late.Tag == "[|]")
+                late.Tag = $"[{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}]";
             if (!late.Animating)
             {
                 late.CreatedMs = Environment.TickCount64;
+                late.VisibleAtCreate = true;
+                if (late.FirstVisibleAtMs == 0) late.FirstVisibleAtMs = late.CreatedMs;
                 BindLaunch(late, late.CreatedMs);
                 late.PrimeAtCreate = WindowFilter.IsPrimeCreate(hwnd);
+                // The window is already on screen. A ghost is possible ONLY when the
+                // pre-cover installed on the second press was already up before this
+                // moment; TryStartLaunchGhost refuses otherwise and never installs one.
+                if (!late.EverShown && _preCoverIntent != null && TryStartLaunchGhost(late, "create-visible"))
+                {
+                    Log.Info($"create 0x{hwnd:X}: create-visible taken over by LaunchGhost");
+                    return;
+                }
             }
-            if (string.IsNullOrEmpty(late.Tag) || late.Tag == "[|]")
-                late.Tag = $"[{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}]";
-            Log.Debug($"create 0x{hwnd:X}: already visible — not a first appearance, recorded only");
+            Log.Debug($"create 0x{hwnd:X}: already visible (create-visible) — not a first appearance, recorded only");
             return;
         }
 
@@ -453,20 +648,22 @@ internal sealed class MotionOrchestrator : IDisposable
         {
             _engine.Cancel(rec.AnimId);
         }
-        // An eligible CREATE is a layout-changing event for routing freshness.
-        _layoutDirtyAt = Environment.TickCount64;
+        // An eligible CREATE is NOT a layout change for the taskbar: a hidden window has
+        // no button, and a visible one announces itself with a SHOW microseconds later.
+        // Marking dirty here (as every CREATE/DESTROY did) expired the routing rows on
+        // every helper window churn and made random dock clicks fall back to native.
         rec.CreatedMs = Environment.TickCount64;
-        BindLaunch(rec, rec.CreatedMs);
-        // Schedule the pre-show dim BEFORE bookkeeping: the dim must race the first
-        // composition, not queue behind text lookups and rect reads.
-        ScheduleDimAfterCreate(hwnd, rec.CreatedMs);
-        rec.PrimeAtCreate = WindowFilter.IsPrimeCreate(hwnd);
+        rec.VisibleAtCreate = false;
+        rec.CreatedIconic = false;
         rec.DimOk = false;
         rec.Animating = false;
         rec.FlightKind = FlightNone;
         rec.OpenSpec = null;
         rec.EverShown = false;
         rec.EverAnimated = false;
+        rec.GhostPassive = false;
+        rec.LastPresentedAtMs = 0;
+        rec.FirstVisibleAtMs = 0;
         rec.Landing = false;
         rec.TakeoverCancelled = false;
         rec.ShowSeenMs = 0;
@@ -499,8 +696,18 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.ClaimAnchorTick = 0;
         rec.LastForegroundMs = 0;
         rec.DimPending = 0;
-        RememberRect(rec, hwnd);
+        DropIconLead(rec);
         rec.Tag = $"[{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}]";
+        // Bind AFTER every reset above: the reset block clears ClaimFgAtStart /
+        // ClaimAnchorRect / ClaimStartedByUser, and running BindLaunch before it wiped
+        // the very claim facts the new window had just bound.
+        BindLaunch(rec, rec.CreatedMs);
+        RememberRect(rec, hwnd);
+        // Start the dim chain LAST: it publishes DimPending synchronously, so anything
+        // that clears the record's counters after it (the reset block above) would erase
+        // the pending-dim handoff the SHOW handler relies on.
+        ScheduleDimAfterCreate(hwnd, rec.CreatedMs);
+        rec.PrimeAtCreate = WindowFilter.IsPrimeCreate(hwnd);
 
         // Hide BEFORE first composition so nothing ever pops on screen — but NEVER on
         // this thread. SetWindowLongPtr to a window whose owner is still inside
@@ -597,8 +804,20 @@ internal sealed class MotionOrchestrator : IDisposable
             return;
         }
 
+        // A busy process (Electron/Qt cold start creates 7-17 windows in ~100ms) gets
+        // at most the first two dims on the urgent lane: the rest queue normally so the
+        // REAL main window's write is not stuck behind a dozen helper windows.
+        var dp = WindowHelpers.GetProcessId(hwnd);
+        var sameProcPending = dp != 0
+            ? _pendingDimByPid.AddOrUpdate(dp, 1, (_, v) => v + 1)
+            : 1;
         WindowDimmer.HideAsyncPreShow(hwnd, ok =>
         {
+            if (dp != 0)
+            {
+                if (_pendingDimByPid.AddOrUpdate(dp, 0, (_, v) => v - 1) <= 0)
+                    _pendingDimByPid.TryRemove(dp, out _);
+            }
             if (ok && (_shuttingDown || !_settings.Enabled))
             {
                 WindowDimmer.RestoreAsync(hwnd);
@@ -718,6 +937,13 @@ internal sealed class MotionOrchestrator : IDisposable
                     return;
                 }
                 Log.Debug($"dim 0x{hwnd:X}: landed before first show");
+                // Keep any pre-cover installed by the same press: the dim path has won
+                // this window while it is still dark, and the cover keeps the desktop
+                // from being exposed in the 150-430ms gap before StartOpenAnimation
+                // hands it to the flight host. It is never dropped here just because the
+                // dim path owns the window; expiry/reconcile still guard against a
+                // window that never appears.
+                ReconcileCover();
                 // The SHOW event for this window has a measured habit of never arriving
                 // (cold start: half a dozen helper windows are created in the same 30ms
                 // and the real one's SHOW is lost in the burst). The dim therefore owns
@@ -725,7 +951,7 @@ internal sealed class MotionOrchestrator : IDisposable
                 ArmShowWatch(hwnd);
                 CompleteDimChain(rec, DimChainState.Landed, "landed");
             });
-        }, urgent: attempt == 0 && prime);
+        }, urgent: attempt == 0 && prime && sameProcPending <= 2);
     }
 
 
@@ -751,16 +977,34 @@ internal sealed class MotionOrchestrator : IDisposable
     }
 
     private bool IsLayoutRelevant(IntPtr hwnd)
-        => _records.ContainsKey(hwnd)
-           || (WindowFilter.IsTopLevel(hwnd) && !WindowFilter.IsIgnoredClass(hwnd)
-               && WindowFilter.LooksLikeAppWindow(hwnd));
+    {
+        // Only a window that can OWN a taskbar button (top-level with no owner, or
+        // WS_EX_APPWINDOW) changes the button set. Any titled popup/dialog/tool window
+        // used to mark the whole routing table dirty on every show, so dock clicks in
+        // the following 100-220ms (up to 1.5s while UIA is busy) went stale/native.
+        if (!WindowFilter.IsTopLevel(hwnd) || WindowFilter.IsIgnoredClass(hwnd)) return false;
+        if (!HasTaskbarButton(hwnd)) return false;
+        return WindowFilter.LooksLikeAppWindow(hwnd)
+               || (_records.TryGetValue(hwnd, out var rec) && rec.EverShown);
+    }
+
+    private static bool HasTaskbarButton(IntPtr hwnd)
+    {
+        var ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
+        if ((ex & NativeMethods.WS_EX_APPWINDOW) != 0) return true;
+        return NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) == IntPtr.Zero;
+    }
 
     private void OnObjectShow(IntPtr hwnd, int eventTime)
     {
-        if (IsLayoutRelevant(hwnd))
+        // Only a FIRST appearance can change the taskbar button set. Restores of known
+        // windows (our own animations included) are NOT layout changes: marking dirty on
+        // every SHOW made each restore/minimize immediately stale-route its own next click.
+        var showKnown = _records.TryGetValue(hwnd, out var showRec);
+        if (!(showKnown && showRec!.CreatedIconic)
+            && IsLayoutRelevant(hwnd) && (!showKnown || !showRec!.EverShown))
         {
-            _layoutDirtyAt = Environment.TickCount64;
-            KickTaskbarSnapshot();
+            NoteLayoutChange();
         }
         DisarmShowWatch(hwnd);   // the real event arrived; the sweep is no longer needed
         NoteCaptureSurface(hwnd); // BEFORE the ignored-class reject: the overlay IS ignored
@@ -771,6 +1015,7 @@ internal sealed class MotionOrchestrator : IDisposable
         // (116 SHOWs/day for one host measured) — never records, never dims, and the
         // cheap reject keeps the log (and the PruneIfForeign probe per SHOW) quiet.
         if (WindowFilter.IsIgnoredClass(hwnd)) return;
+        NoteScreenChange(hwnd);
 
         // a recycled hwnd can carry a stale ledger entry (lost DESTROY) whose restore
         // would write the dead window's style into this one — drop it before trusting
@@ -796,12 +1041,37 @@ internal sealed class MotionOrchestrator : IDisposable
             }
             rec = GetOrAddRecord(hwnd);
             rec.CreatedMs = Environment.TickCount64;
+            if (rec.FirstVisibleAtMs == 0) rec.FirstVisibleAtMs = rec.CreatedMs;
             rec.Tag = $"[{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}]";
-            if (_watcher.Clicks.TryGetRecentClick(out var click, out _)) rec.Origin = click;
+            // The CREATE event was lost/never a candidate: bind from the watcher's own
+            // handler tick (handler lag is tolerated inside BindLaunch) so a quick window
+            // whose CREATE was dropped still gets its launch/claim.
+            BindLaunch(rec, rec.CreatedMs);
+            if (!rec.Origin.HasValue && _watcher.Clicks.TryGetRecentClick(out var click, out _)) rec.Origin = click;
+            if (_preCoverIntent != null && TryStartLaunchGhost(rec, "show-unknown"))
+            {
+                Log.Info($"show 0x{hwnd:X}: unknown/create-lost window taken over by LaunchGhost");
+                return;
+            }
             rec.EverShown = true;
             rec.TakeoverCancelled = true;
             rec.LastSkip = "native-no-pre-dim";
             NativeSkip("native-no-pre-dim", hwnd, "unknown window — no create dim");
+            ReconcileCover();
+            return;
+        }
+        // Created iconic and never shown (see OnObjectCreate): its SHOW is plumbing.
+        if (rec.CreatedIconic)
+        {
+            DisarmShowWatch(hwnd);
+            return;
+        }
+        // A known record can be a shell/helper window that acquired a record earlier;
+        // never take it over or leave a dim on it.
+        if (WindowFilter.IsExplorerHelper(hwnd) || !WindowFilter.LooksLikeAppWindow(hwnd))
+        {
+            if (rec.DimPending == 0) WindowDimmer.RestoreAsync(hwnd);
+            Log.Debug($"show skip 0x{hwnd:X}: known non-app/helper window");
             return;
         }
         rec.HiddenByApp = false;
@@ -818,11 +1088,19 @@ internal sealed class MotionOrchestrator : IDisposable
         // the first show is a plain visibility change, so just make sure it is visible.
         if (rec.EverShown)
         {
+            // An ALREADY-SEEN window becoming visible/foreground again can be a desktop
+            // shortcut activating an app that is still running (minimized or in the
+            // background). That is a user launch too, so give it the icon→window flight
+            // while the pre-press snapshot covers the native activation. No intent/no
+            // matching name -> leave the ordinary show path untouched.
+            if (_preCoverIntent != null
+                && TryStartLaunchGhost(rec, "show-existing", existingActivation: true, eventTickMs: EventTick(eventTime))) return;
             // A cancelled takeover owns its own dim: the late write's continuation puts
             // the window back itself. Restoring here would race it with a second style
             // write into a window the user is already looking at.
             if (rec.DimPending == 0 && !rec.TakeoverCancelled) WindowDimmer.RestoreAsync(hwnd);
             SyncDesired(rec, "show");
+            ReconcileCover();
             return;
         }
 
@@ -878,8 +1156,14 @@ internal sealed class MotionOrchestrator : IDisposable
             // flight of a window that was never visible in the first place.
             rec.TakeoverCancelled = true;
             rec.LastSkip = $"native-no-pre-dim ({reason})";
+            if (_preCoverIntent != null
+                && TryStartLaunchGhost(rec, "show-rejected", existingActivation: true, eventTickMs: EventTick(eventTime)))
+                return;
+            if (rec.BoundLaunch is { } rejLaunch && CoverBelongsTo(rejLaunch, hwnd))
+                AbandonPreCover(rejLaunch, "show-rejected");
             NativeSkip("native-no-pre-dim", hwnd, held ? $"{reason} (after a successful hold)" : reason);
             if (rec.DimPending == 0) WindowDimmer.RestoreAsync(hwnd);
+            ReconcileCover();
             return;
         }
         // The first moment WE know this window is on screen. Compared with the dim's
@@ -891,6 +1175,7 @@ internal sealed class MotionOrchestrator : IDisposable
         // claimed this window yet?") reads exactly this flag. Setting it before the
         // verdict is what made every in-flight write look like a late one.
         rec.ShowSeenMs = Environment.TickCount64;
+        if (rec.FirstVisibleAtMs == 0) rec.FirstVisibleAtMs = rec.ShowSeenMs;
 
         // ------------------------------------------------------------------
         // PURE-FIRST: exactly two outcomes, and nothing else.
@@ -933,6 +1218,11 @@ internal sealed class MotionOrchestrator : IDisposable
             return;
         }
 
+        // An ALREADY-INSTALLED pre-cover needs no owned dim and must not wait behind an
+        // in-flight dim write (400-700ms of a frozen desktop): the ghost takes off NOW
+        // over its own cover. Only a provisional binding requires the reconcile path.
+        if (rec.BoundLaunch != null && _preCoverIntent != null
+            && TryStartLaunchGhost(rec, "show-covered")) return;
         // No owned dim. If a write is still in flight, this handler is NOT the one that
         // decides — see below.
         // A write is still coming while the chain is active — including its backoff gap.
@@ -961,7 +1251,15 @@ internal sealed class MotionOrchestrator : IDisposable
             // A lost completion must not leave the window dark: same bounded recheck the
             // create path uses. It only acts when nobody claimed the window by then.
             var genAtShow = rec.Gen;
-            PostOnHost(DimHandoffGraceMs, () =>
+            // A SHOW that reached us within ~2 compositions of happening may not have been
+            // composited yet (Electron's busy main thread): an in-flight write still has a
+            // chance to land "before visible", so it gets the longer grace. A SHOW that
+            // sat queued behind a busy thread is already on screen and keeps the tight
+            // 400ms bound — pure-first is not relaxed for it.
+            var showAge = Environment.TickCount64 - EventTick(eventTime);
+            var grace = showAge <= (long)Math.Clamp(AnimationEngine.CompositionPeriodMs * 2, 20, 60) * 2
+                ? 700 : DimHandoffGraceMs;
+            PostOnHost(grace, () =>
             {
                 if (rec.Gen != genAtShow || rec.Animating || rec.EverShown) return;
                 // The write's own completion may already have ruled (and be restoring
@@ -972,13 +1270,11 @@ internal sealed class MotionOrchestrator : IDisposable
                 if (rec.TakeoverCancelled) return;
                 if (!WindowDimmer.IsDimmed(hwnd))
                 {
-                    // The dim never landed, or it was undone on its own lane because the
-                    // window became visible during the write. Nothing claimed this window
-                    // and nothing is coming — close the state machine HERE.
-                    rec.TakeoverCancelled = true;
-                    rec.EverShown = true;
-                    rec.LastSkip = "native-pending-dim";
-                    NativeSkip("native-pending-dim", hwnd, "pending dim never landed before show");
+                    // Unified terminal verdict: only an already-installed pre-cover can
+                    // still turn this into a ghost. Nothing is installed from here — the
+                    // window is visible, so a cover painted now would BE the flash.
+                    if (NoPreShowVerdict(rec, "pending-timeout", "native-pending-dim",
+                            "pending dim never landed before show")) return;
                     return;
                 }
                 RestoreLateDim(hwnd, rec, "dim-handoff-timeout");
@@ -991,11 +1287,28 @@ internal sealed class MotionOrchestrator : IDisposable
         // is at alpha 4, the handler never runs for it again (line 591 sees EverShown), and
         // the only rescue left is the watchdog 1.5s later — measured as "点了任务栏，窗口
         // 半天不出来". Not counted as late-dim: nothing of ours landed after this show.
-        if (WindowDimmer.IsDimmed(hwnd)) WindowDimmer.RestoreAsync(hwnd);
+        // Unified terminal verdict for a first show with no owned pre-show dim: an
+        // already-installed pre-cover (started at press2, before this window was visible)
+        // may still fly a ghost; otherwise the window is honestly native.
+        if (NoPreShowVerdict(rec, "show-native", "native-no-pre-dim",
+                rec.VisibleAtCreate ? "create-visible" : "no pre-show dim")) return;
+    }
+
+    /// <summary>Shared verdict for EVERY visible-without-pre-show-dim terminal branch
+    /// (pending timeout, show-native, decloak-without-dim, ...). The ONLY non-native exit
+    /// is a ghost on an already-installed pre-cover. It never installs a cover.</summary>
+    private bool NoPreShowVerdict(WindowRecord rec, string source, string skipReason, string detail)
+    {
+        if (_preCoverIntent != null && TryStartLaunchGhost(rec, source)) return true;
+        if (rec.BoundLaunch is { } npLaunch && CoverBelongsTo(npLaunch, rec.Hwnd))
+            AbandonPreCover(npLaunch, "no-pre-dim");
         rec.TakeoverCancelled = true;
         rec.EverShown = true;
-        rec.LastSkip = "native-no-pre-dim";
-        NativeSkip("native-no-pre-dim", hwnd, "no pre-show dim");
+        rec.LastSkip = skipReason;
+        if (WindowDimmer.IsDimmed(rec.Hwnd)) WindowDimmer.RestoreAsync(rec.Hwnd);
+        NativeSkip(skipReason, rec.Hwnd, detail);
+        ReconcileCover();
+        return false;
     }
 
     /// <summary>
@@ -1013,6 +1326,18 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.DimOk = false;
         rec.LastSkip = why;
         DisarmShowWatch(hwnd);   // nobody is waiting for this window's reveal any more
+        if (_preCoverIntent != null && CoverBelongsTo(_preCoverIntent, hwnd))
+        {
+            // A cover installed BEFORE the window became visible still owns this
+            // appearance: let the reconciliation either fly its ghost or drop the cover
+            // once the 150ms window passes, instead of ruling native here.
+            WindowDimmer.RestoreAsync(hwnd, ok =>
+            {
+                if (!ok) Log.Debug($"late-dim 0x{hwnd:X}: restore not confirmed — watchdog owns it");
+            });
+            ReconcileCover();
+            return;
+        }
         NativeSkip(why, hwnd, "dim landed after the show event");
         WindowDimmer.RestoreAsync(hwnd, ok =>
         {
@@ -1038,6 +1363,8 @@ internal sealed class MotionOrchestrator : IDisposable
         }
         if (detail.Contains("iconic", StringComparison.OrdinalIgnoreCase))
             Interlocked.Increment(ref _iconicNative);
+        if (detail.Contains("create-visible", StringComparison.OrdinalIgnoreCase))
+            Interlocked.Increment(ref _nativeCreateVisible);
         // One counter for four unrelated problems. `fullscreen`, `iconic`, `rect too
         // small` and "the write was refused" all landed in native-no-pre-dim, so the
         // session summary reported a single number whose causes have OPPOSITE fixes:
@@ -1052,7 +1379,11 @@ internal sealed class MotionOrchestrator : IDisposable
             bucket = reason + ":" + (sp > 0 ? detail[..sp] : detail);
         }
         _nativeSkipByReason.AddOrUpdate(bucket, 1, (_, v) => v + 1);
-        Log.Info($"open native 0x{hwnd:X} [{reason}] [{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}] {detail}");
+        Log.Info($"open native 0x{hwnd:X} [{reason}] [{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}] {detail}"
+                 + (_records.TryGetValue(hwnd, out var nr)
+                     ? $" (visibleAtCreate={nr.VisibleAtCreate} prime={nr.PrimeAtCreate} dimPending={nr.DimPending} " +
+                       $"dimReady={WindowDimmer.IsReady(hwnd)} elapsed={(Environment.TickCount64 - nr.CreatedMs)}ms)"
+                     : ""));
     }
 
     /// <summary>
@@ -1083,10 +1414,7 @@ internal sealed class MotionOrchestrator : IDisposable
             }
             rec.PendingDecloak = false;
             Log.Debug($"decloak 0x{hwnd:X}: without a ready dim");
-            rec.EverShown = true;
-            rec.TakeoverCancelled = true;
-            rec.LastSkip = "decloak-without-dim";
-            NativeSkip("native-no-pre-dim", hwnd, "decloak without dim");
+            NoPreShowVerdict(rec, "decloak", "native-no-pre-dim", "decloak without dim");
             return;
         }
         // Uncloak is NOT a licence to skip the flight vetoes: honour fullscreen/iconic/
@@ -1108,11 +1436,20 @@ internal sealed class MotionOrchestrator : IDisposable
 
     private void OnObjectHide(IntPtr hwnd)
     {
-        if (IsLayoutRelevant(hwnd))
+        // A HIDE is layout-relevant only when an app window hides itself while NOT
+        // iconic and NOT by our own minimize (a tray app / app-hide removes its button).
+        // Our own minimize/restore HIDE/SHOW must not dirty the routing snapshot.
+        NoteScreenChange(hwnd);
+        var hideKnown = _records.TryGetValue(hwnd, out var hideRec);
+        var ownMinimizeHide = hideKnown && (hideRec!.Minimized || hideRec.FlightKind == FlightMinimize);
+        if (IsLayoutRelevant(hwnd) && !NativeMethods.IsIconic(hwnd) && !ownMinimizeHide
+            && !(hideKnown && hideRec!.CreatedIconic))
         {
-            _layoutDirtyAt = Environment.TickCount64;
-            KickTaskbarSnapshot();
+            NoteLayoutChange();
         }
+        // The app hid its own window while a hover pre-park copy was standing behind it:
+        // the copy would be revealed as a still of a window the user just dismissed.
+        if (_parkedHwnd == hwnd) UnparkCopy();
         ReleaseCaptureSurface(hwnd);
         if (!_records.TryGetValue(hwnd, out var rec)) return;
         SyncDesired(rec, "hide");
@@ -1144,7 +1481,7 @@ internal sealed class MotionOrchestrator : IDisposable
                     rec.LandingRelease = null;
                     if (lt != IntPtr.Zero) _engine.Unregister(lt);
                     try { lr?.Invoke(); } catch { }
-                    try { _watcher.Host?.ClearFreeze(hwnd); } catch (ObjectDisposedException) { }
+                    DropVisualCover(rec);
                 }
             }
             if (rec.Animating)
@@ -1153,21 +1490,35 @@ internal sealed class MotionOrchestrator : IDisposable
                 rec.Animating = false;
                 rec.FlightKind = FlightNone;
                 rec.OpenSpec = null;
+                // A cancelled LaunchGhost still owns its full-screen pre-press cover;
+                // leaving it behind freezes the desktop on the snapshot.
+                DropVisualCover(rec);
             }
         }
+        if (rec.BoundLaunch is { } hidLaunch && CoverBelongsTo(hidLaunch, hwnd))
+            AbandonPreCover(hidLaunch, "window-hide");
         if (rec.DimPending == 0) WindowDimmer.RestoreAsync(hwnd);
+        ReconcileCover();
         PublishRoutes();
     }
 
     private void OnObjectDestroy(IntPtr hwnd)
     {
-        if (IsLayoutRelevant(hwnd))
-        {
-            _layoutDirtyAt = Environment.TickCount64;
-            KickTaskbarSnapshot();
-        }
         DisarmShowWatch(hwnd);
+        NoteScreenChange(hwnd);
+        if (_parkedHwnd == hwnd) UnparkCopy();
         ReleaseCaptureSurface(hwnd);
+        var destroyKnown = _records.TryGetValue(hwnd, out var destroyRec);
+        if (destroyKnown && destroyRec!.EverShown
+            && (IsLayoutRelevant(hwnd) || destroyRec.LastTaskbarIconRect.IsValid))
+        {
+            // Only a window that actually had a taskbar button changes the layout;
+            // destroying an invisible helper (or a created-iconic one) does not.
+            // A MINIMIZED window is not "top-level visible" to IsLayoutRelevant, so
+            // the record's taskbar evidence is what keeps its button change from
+            // staying stale for up to a snapshot interval.
+            NoteLayoutChange();
+        }
         _records.TryRemove(hwnd, out var rec);
         WindowDimmer.RestoreAsync(hwnd); // no-op unless dimmed; keeps the dim map clean
 
@@ -1193,8 +1544,11 @@ internal sealed class MotionOrchestrator : IDisposable
             rec.LandingRelease = null;
             if (lt != IntPtr.Zero && _engine.IsRegistered(lt)) _engine.Unregister(lt);
             try { lr?.Invoke(); } catch { /* flight release is idempotent */ }
+            rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
         }
-        try { _watcher.Host?.ClearFreeze(hwnd); } catch (ObjectDisposedException) { }
+        ClearFreezeAllHosts(hwnd);
+        DropIconLead(rec);
         if (rec.Animating)
         {
             _engine.Cancel(rec.AnimId);
@@ -1208,6 +1562,11 @@ internal sealed class MotionOrchestrator : IDisposable
     /// <summary>Runs on the RectCache thread — keep it cheap and thread-safe.</summary>
     private void OnRectChanged(IntPtr hwnd)
     {
+        // Any real app window moving/resizing changes what a desktop screenshot shows: a
+        // pre-press picture captured before this moment is stale (TryInstallPreCover).
+        if (NativeMethods.IsWindowVisible(hwnd) && !WindowFilter.IsIgnoredClass(hwnd)
+            && !WindowFilter.IsExplorerHelper(hwnd) && WindowFilter.LooksLikeAppWindow(hwnd))
+            Interlocked.Exchange(ref _lastScreenChangeAtMs, Environment.TickCount64);
         // a parked copy is a STATIC picture: if the window moves, the copy would be left
         // behind in the vacated area (a ghost that follows a drag), so it goes
         //
@@ -1255,51 +1614,140 @@ internal sealed class MotionOrchestrator : IDisposable
     }
 
     /// <summary>Watcher thread only — both the writer and every reader live there.</summary>
-    private void OnForeground(IntPtr hwnd)
+    private void OnForeground(IntPtr hwnd, int eventTime)
     {
         if (hwnd == _currentFg) return;
         _currentFg = hwnd;
-        // published for the hook thread — see _foregroundClass. Both reads are cheap
-        // win32k lookups (no message is sent to the target), which is why they can live
-        // here and must NOT live in the hook callback. Guarded because this runs inside a
-        // WinEvent callback: a throw here would abort the rest of the foreground handling
-        // (rect memory + pre-park) for a window that is perfectly fine.
         try
         {
-            _foregroundClass = WindowHelpers.GetClassName(hwnd);
-            _foregroundProcess = WindowHelpers.GetProcessName(hwnd);
+            _foregroundClass = hwnd != IntPtr.Zero ? WindowHelpers.GetClassName(hwnd) : string.Empty;
+            _foregroundProcess = hwnd != IntPtr.Zero ? WindowHelpers.GetProcessName(hwnd) : string.Empty;
         }
         catch (Exception ex) { Log.Debug($"foreground identity read failed: {ex.Message}"); }
 
-        // A window that was ALREADY open when WinMotion started (or one that was just
-        // restored from a state we never animated) has no recorded rectangle. Its first
-        // minimize then fails the "where does it start" lookup — the live query returns
-        // the -32000 sentinel because the window is already iconic by the time the event
-        // reaches us — and the whole gesture falls back to the native animation. This is
-        // literally the "有的窗口没有动画，点第二次又有了" report.
-        //
-        // FOREGROUND is the one moment the rectangle is guaranteed to be valid and
-        // un-minimized, so remember it here.
-        var fgRec = GetOrAddRecord(hwnd);
-        fgRec.LastForegroundMs = Environment.TickCount64;
-        SyncDesired(fgRec, "foreground");
+        // Shell/taskbar/IME/helper windows never become app records: creating a record
+        // (and RememberRect/ApplyPark) for a tray flyout or system adapter put them into
+        // open-native / dim-slow accounting and wasted lanes. Only _currentFg/identity
+        // is updated for them; active flights are still re-evaluated for MovedOn.
+        if (hwnd == IntPtr.Zero || WindowFilter.IsIgnoredClass(hwnd)
+            || WindowFilter.IsExplorerHelper(hwnd) || !WindowFilter.LooksLikeAppWindow(hwnd))
+        {
+            // Shell/launcher/IME foregrounds are NOT "the user moved to another app":
+            // abandoning the cover here let a launcher, search host or input UI that
+            // briefly took the foreground kill the pre-cover of a desktop launch still
+            // in progress. Genuine "moved on" is a real OTHER APP window (see the app
+            // branch below) or a new press (OnPressStarted).
+            ReflowFlightLayers(hwnd);
+            PublishRoutes();
+            return;
+        }
+        NoteScreenChange(hwnd);
+
+        // Do NOT latch EverShown for a record that only exists because this FOREGROUND
+        // event arrived before CREATE: a new window held at alpha 4 can become foreground
+        // while its SHOW is still queued, and marking it "already seen" here would make
+        // the SHOW handler skip the open animation and go native. Only a record that
+        // existed before this event is a genuinely seen window.
+        var existed = _records.TryGetValue(hwnd, out var fgRec);
+        if (!existed || fgRec == null) fgRec = GetOrAddRecord(hwnd);
+        var fgNow = Environment.TickCount64;
+        fgRec.LastForegroundMs = fgNow;
+        var visibleNow = NativeMethods.IsWindowVisible(hwnd) && !NativeMethods.IsIconic(hwnd);
+        if (visibleNow && fgRec.FirstVisibleAtMs == 0) fgRec.FirstVisibleAtMs = fgNow;
         RememberRect(fgRec, hwnd);
+        // An existing window only becomes a ghost when a pre-cover is ALREADY installed
+        // and its intent matches this window by confirmed item + name (FindActivationIntent
+        // has no anonymous fallback). Ordinary foreground changes — Alt+Tab, task view,
+        // an app activating itself, a dialog — never start a ghost.
+        var ghosted = false;
+        if (_preCoverIntent != null)
+            ghosted = TryStartLaunchGhost(fgRec, "foreground-activate", existingActivation: true,
+                eventTickMs: EventTick(eventTime));
+        if (!ghosted)
+        {
+            var held = WindowDimmer.IsReady(hwnd) || WindowDimmer.IsDimmed(hwnd)
+                       || fgRec.DimPending > 0 || fgRec.DimChain.IsActive;
+            if (existed && visibleNow && !held && !fgRec.Animating && !fgRec.Landing && !fgRec.Primed)
+                fgRec.EverShown = true;
+            SyncDesired(fgRec, "foreground");
+            // Foreground moved to some OTHER window while a cover is waiting for its
+            // launch: the user went elsewhere — drop the picture instead of letting it
+            // freeze the desktop until the TTL. A helper/splash of the SAME launch (same
+            // process as the intent's assigned window, or a name match) is still the
+            // launch in progress, not the user moving on.
+            if (_preCoverIntent != null && !ReferenceEquals(fgRec.BoundLaunch, _preCoverIntent))
+            {
+                var pending = _preCoverIntent;
+                var assigned = pending.AssignedHwnd;
+                var sameLaunch = (assigned != IntPtr.Zero && SameProcess(assigned, hwnd))
+                                 || LaunchNameMatches(pending, hwnd)
+                                 // An existing Explorer folder window that came forward
+                                 // because the user activated the desktop item is the
+                                 // launch in progress, never "the user moved on".
+                                 || IsShellFolderWindow(fgRec)
+                                 // A window CREATED after the press is part of the same
+                                 // launch in progress (splash / helper / main window) —
+                                 // not the user moving to another app.
+                                 || (fgRec.CreatedMs >= pending.PressTick
+                                     && fgNow - pending.PressTick < 10_000);
+                if (!sameLaunch) AbandonPreCover(pending, "fg-moved-on");
+            }
+        }
+        ReconcileCover();
 
         WarmTaskbarAnchor(hwnd);
-        // Pre-place the copy the moment a window becomes foreground — NOT only on hover.
-        //
-        // The hover path only covers a user who moves the pointer onto the caption button
-        // or the taskbar icon and then clicks. A fast click (or a keyboard minimize) had
-        // no copy standing behind the window, so the flight could only start one
-        // composition AFTER the window vanished: a single frame of desktop showing
-        // through. That is the "有时候闪一下，有时候不闪" — whether it flashed depended
-        // on where the pointer had been a moment earlier.
-        //
-        // Parking here makes it unconditional: the copy is behind the window (invisible,
-        // it cannot cover the window's own menus), lives until the window moves, and is
-        // adopted as-is by the next minimize.
         ApplyPark(hwnd);
+        ReflowFlightLayers(hwnd);
         PublishRoutes();
+    }
+
+    /// <summary>On a foreground change, re-check every HOT flight: minimize stays topmost
+    /// (it is flying to the taskbar regardless of the new foreground), but a restore/open
+    /// whose claim is now truly MovedOn/Background immediately drops its own host below the
+    /// new foreground instead of waiting for the landing to go quiet.</summary>
+    private void ReflowFlightLayers(IntPtr fg)
+    {
+        if (_shuttingDown) return;
+        foreach (var rec in _records.Values)
+        {
+            var host = rec.FlightHost;
+            if (host == null || !host.IsHotLayer || rec.FlightHostDemoted) continue;
+            if (!rec.Animating && !rec.Landing) continue;
+            if (!rec.Landing && rec.FlightKind == FlightMinimize)
+            {
+                // minimize stays hot, and must be re-asserted: a new foreground is
+                // inserted at the top of the topmost band and covered the copy.
+                host.RaiseHot();
+                continue;
+            }
+            // Still-claimed flights are re-asserted above the new foreground; only a
+            // genuine move to another app may demote them below.
+            if (EvaluateClaim(rec) is Claim.Claimed or Claim.AlreadyForeground && IsOtherAppWindow(fg, rec.Hwnd) == false)
+            {
+                host.RaiseHot();
+                continue;
+            }
+            // A LANDING has already had FlightKind cleared by its flight completion; only
+            // open/restore land, so every landing is eligible for demotion on MovedOn.
+            if (!rec.Landing && rec.FlightKind is not (FlightRestore or FlightOpen)) continue;
+            // Only a genuine OTHER APP foreground justifies hiding the flight. Clicking
+            // the next desktop icon makes the shell/desktop root the foreground for a
+            // moment (Progman 0x203AE in the field logs); Reflow used to treat that as
+            // MovedOn and demote the still-flying copy, so a fast second double-click
+            // made the first icon's animation vanish mid-air. Shell/desktop/helper
+            // foregrounds are not "the user moved to another app".
+            if (!IsOtherAppWindow(fg, rec.Hwnd)) continue;
+            var claim = EvaluateClaim(rec);
+            if (claim is Claim.Claimed or Claim.AlreadyForeground) continue;
+            // NEVER drop the hot host mid-flight: a shared/pre-cover host cannot be
+            // demoted without dragging other flights down, and dropping it made the
+            // animation vanish the instant the user clicked elsewhere. The flight
+            // finishes on its layer; a landing whose claim no longer holds will not
+            // raise or activate the window (RevealFrontAfterCover checks the claim).
+            rec.FlightHostDemoted = true;
+            Log.Info($"reflow 0x{rec.Hwnd:X}: moved-on flight kept hot until landing "
+                     + $"(claim={ClaimEvaluator.Reason(claim)} fg=0x{fg:X} kind={rec.FlightKind})");
+        }
     }
 
     // ------------------------------------------------------------- animations
@@ -1321,11 +1769,40 @@ internal sealed class MotionOrchestrator : IDisposable
     private volatile RouteRow[] _routes = Array.Empty<RouteRow>();
     private long _pressSeq;
     private IntPtr _pressTarget;
+    private IntPtr _lastPressFg;
     private int _lastPressX, _lastPressY;
     private long _lastPressMs;
+    private long _createdIconicIgnored;
+    private long _releasedDropped;
+    private long _activateAnimated;
+    /// <summary>Tick of the most recent layout-relevant window state change; routing rows
+    /// built from an older snapshot are treated as stale.</summary>
     private long _layoutDirtyAt;
+    /// <summary>When a real (non-ignored) window last appeared / hid / moved on screen.
+    /// A pre-press snapshot older than this is no longer a picture of the screen it is
+    /// about to cover (see TryInstallPreCover "screen-changed").</summary>
+    private long _lastScreenChangeAtMs;
     private long _staleRoutingNative;
     private long _selfReqSeq;
+
+    /// <summary>Records a taskbar-layout change (first SHOW, non-iconic HIDE, DESTROY) and
+    /// asks the snapshot pump for a fresh pass. CREATE deliberately does NOT call this.</summary>
+    private void NoteLayoutChange()
+    {
+        _layoutDirtyAt = Environment.TickCount64;
+        KickTaskbarSnapshot();
+    }
+
+    /// <summary>Any visible real app window appearing, hiding, moving or resizing changes
+    /// what a desktop screenshot would show. A pre-press picture captured before this
+    /// moment is stale and must not be installed as a cover.</summary>
+    private void NoteScreenChange(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        if (WindowFilter.IsIgnoredClass(hwnd) || WindowFilter.IsExplorerHelper(hwnd)
+            || !WindowFilter.LooksLikeAppWindow(hwnd)) return;
+        Interlocked.Exchange(ref _lastScreenChangeAtMs, Environment.TickCount64);
+    }
 
     /// <summary>
     /// A screen-capture surface is on screen (Win+Shift+S, snipping tool), until this
@@ -1351,10 +1828,45 @@ internal sealed class MotionOrchestrator : IDisposable
     private IntPtr _pendingHwnd;
     private DRect _pendingButton;
     private bool _pendingGroup;
+    private IntPtr[]? _pendingGroupMembers;
+
+    // Explorer's taskbar hover preview ("Xaml_WindowedPopupClass" owned by Shell_TrayWnd)
+    // sits right above the clicked button and covers the copy's first 100–150ms. Hidden
+    // for the duration of an owned taskbar flight and restored after landing.
+    private readonly HashSet<IntPtr> _hiddenTrayPreviews = new();
+    private int _trayPreviewGen;
+    private DRect _trayPreviewButton;
+    private long _trayPreviewDeadlineMs;
+    private DPoint _pendingAnchorPoint;
+    private long _pendingAnchorTick;
+    private long _pendingGestureSeq;
+    /// <summary>A taskbar press that was deliberately left to the shell (stale routing,
+    /// own=false, covered taskbar). The external MINIMIZESTART of that same press must not
+    /// start a second WinMotion flight on top of the native one.</summary>
+    private IntPtr _nativePressHwnd;
+    private long _nativePressUntil;
 
     private const int LaunchRingSize = 8;
     private LaunchIntent[] _launchRing = Array.Empty<LaunchIntent>();
     private long _launchSeq;
+
+    // ---- pre-cover state (watcher thread only) --------------------------------
+    // The full-screen pre-press picture is installed BEFORE the launch window can
+    // appear (on the second press of a desktop double-click) and lives on one hot
+    // host. A ghost that starts later may only take over this already-installed cover;
+    // it never installs a picture over a window that is already visible.
+    private const int DefaultPreCoverTtlMs = 4000;
+    private const long PreCoverSlotBase = 0x40000000L;
+    private LaunchIntent? _preCoverIntent;
+    private OverlayHost? _preCoverHost;
+    private long _preCoverInstalledAtMs;
+    private long _preCoversInstalled;
+    private long _preCoversAbandoned;
+    private long _ghostsStarted;
+    private long _ghostSkipped;
+    private long _ghostLate;
+    private long _openSkippedStale;
+    private long _consumeLost;
 
     // Claim anchor of the press target for the pending click (hook thread writes; watcher
     // reads on release through the record).
@@ -1374,7 +1886,36 @@ internal sealed class MotionOrchestrator : IDisposable
     /// <summary>Lifetime of an intent whose window can be PROVEN to postdate the press.
     /// Longer than any cold start we care about; short enough that a stale intent cannot
     /// outlive the user's attention.</summary>
-    private const int LaunchIntentMaxMs = 30_000;
+    private const int LaunchIntentMaxMs = 10_000;
+    /// <summary>Recent-any-click fallback for windows created/SHOWn right after a click
+    /// that did not come from a launch surface (e.g. a link inside an app).</summary>
+    private const int RecentClickMaxMs = 1500;
+    /// <summary>Launch intent age limits. The old 10s "any old press" rule bound an
+    /// unrelated later window to a stale click. A match by app/icon name is strong enough
+    /// to tolerate a slow cold start; an anonymous FIFO fallback is only for the first
+    /// second or so. Existing-window activation is stricter still (no newer press).</summary>
+    private const int LaunchBindMaxMs = 3500;
+    private const int LaunchExistingMaxMs = 2200;
+    private const int LaunchTaskbarExistingMaxMs = 1600;
+    private const int LaunchSnapshotMaxAgeMs = 5000;
+    /// <summary>A pre-press picture older than this is no longer a picture of "before this
+    /// launch": the taskbar may have re-centred, windows may have moved. Do not cover a
+    /// fresh window with a stale desktop; fall back to the normal dim/native path.</summary>
+    private const int LaunchGhostMaxSnapshotAgeMs = 2200;
+    private const int MaxConcurrentSnapshots = 2;
+    private int _snapshotCaptures;
+    /// <summary>Dim writes currently queued/in-flight per process (A8 lane priority).</summary>
+    private readonly ConcurrentDictionary<uint, int> _pendingDimByPid = new();
+
+    /// <summary>Converts a WinEvent dwmsEventTime (GetTickCount domain) to TickCount64.
+    /// Binding and launch-age checks must use the event's own time, not the late handler
+    /// tick — a queued event read as "now" made old presses look fresh.</summary>
+    private static long EventTick(int eventTime)
+    {
+        var now64 = Environment.TickCount64;
+        var delta = unchecked((int)((uint)Environment.TickCount - (uint)eventTime));
+        return now64 - delta;
+    }
 
     /// <summary>Lifetime for the no-evidence case (a press on an already-open window).
     /// Short on purpose: nothing ties it to the window except recency.</summary>
@@ -1414,6 +1955,9 @@ internal sealed class MotionOrchestrator : IDisposable
     private long _openLanded;
     private long _openCancelled;
     private long _iconicNative;
+    private long _nativeCreateVisible;
+    private long _movedOnClaims;
+    private long _freezeFailures;
     /// <summary>Same fall-backs, bucketed by WHY (reason, or reason:detail-word for
     /// native-no-pre-dim). Printed in the shutdown summary so a single line can assert
     /// "fullscreen=0" without --verbose.</summary>
@@ -1560,11 +2104,7 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         try
         {
-            var under = NativeMethods.WindowFromPoint(new NativeMethods.POINT
-            {
-                X = (int)pt.X,
-                Y = (int)pt.Y,
-            });
+            var under = TopWindowAtPressPoint(pt);
             if (under == IntPtr.Zero) return false;
             var h = under;
             for (var i = 0; i < 8 && h != IntPtr.Zero; i++)
@@ -1579,6 +2119,35 @@ internal sealed class MotionOrchestrator : IDisposable
         {
             return false;   // never let a probe on the hook thread decide a press
         }
+    }
+
+    /// <summary>The top-level window physically under <paramref name="pt"/>, looking
+    /// THROUGH WinMotion's own overlay layers when they are hit-tested at that point
+    /// (a pre-press cover is painted over the desktop while it waits for its launch
+    /// window; a press must still be classified by what the user actually sees beneath).</summary>
+    private static IntPtr TopWindowAtPressPoint(DPoint pt)
+    {
+        try
+        {
+            var h = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = (int)pt.X, Y = (int)pt.Y });
+            if (h == IntPtr.Zero) return IntPtr.Zero;
+            var root = NativeMethods.GetAncestor(h, NativeMethods.GA_ROOT);
+            var probe = root != IntPtr.Zero ? root : h;
+            if (!OverlayHost.IsOverlayHandle(probe) && !OverlayHost.IsOverlayHandle(h)) return h;
+            // Walk the z-order from the top, skipping every overlay layer of our own.
+            var cur = NativeMethods.GetWindow(IntPtr.Zero, NativeMethods.GW_HWNDFIRST);
+            for (var i = 0; i < 2048 && cur != IntPtr.Zero; i++)
+            {
+                if (OverlayHost.IsOverlayHandle(cur)) { cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDNEXT); continue; }
+                if (!NativeMethods.IsWindowVisible(cur) || NativeMethods.IsIconic(cur)) { cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDNEXT); continue; }
+                if (NativeMethods.GetWindowRect(cur, out var r)
+                    && pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom)
+                    return cur;
+                cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDNEXT);
+            }
+        }
+        catch { }
+        return IntPtr.Zero;
     }
 
     /// <summary>How long a capture surface keeps the press path standing down if its HIDE
@@ -1620,6 +2189,315 @@ internal sealed class MotionOrchestrator : IDisposable
         for (var i = 0; i < len - 1; i++) next[i] = old[firstOld + i];
         next[len - 1] = intent;
         Volatile.Write(ref _launchRing, next);
+        PruneLaunchSnapshots();
+    }
+
+    /// <summary>Starts the pre-press snapshot for a CONFIRMED desktop-item intent only,
+    /// and only when no overlay is currently on screen.</summary>
+    private void EnsureLaunchSnapshot(LaunchIntent intent)
+    {
+        if (intent.IsConsumed || intent.Snapshot != null || intent.SnapshotPending) return;
+        // No "overlay active" veto: skipping the capture whenever an earlier flight was
+        // still on screen left the NEXT desktop launch with no picture and therefore no
+        // cover at all ("连续启动，第二次必丢封面"). The picture is only used as a cover
+        // while the press is the newest one, so a rare baked-in frame is preferable to a
+        // missing animation.
+        CaptureLaunchSnapshot(intent);
+    }
+
+    /// <summary>Start the pre-launch screen capture on a worker. Desktop-item launches
+    /// only: taskbar presses are dominated by minimize/restore toggles and shell surfaces
+    /// are not launch surfaces at all.</summary>
+    private void CaptureLaunchSnapshot(LaunchIntent intent)
+    {
+        if (Interlocked.Increment(ref _snapshotCaptures) > MaxConcurrentSnapshots)
+        {
+            Interlocked.Decrement(ref _snapshotCaptures);
+            intent.CompleteSnapshot(null);
+            return;
+        }
+        intent.MarkSnapshotPending();
+        var startedAt = Environment.TickCount64;
+        _ = Task.Run(() =>
+        {
+            ScreenSnapshot? snap = null;
+            try { snap = ScreenSnapshot.Capture(startedAt); }
+            catch { snap = null; }
+            finally
+            {
+                try
+                {
+                    intent.CompleteSnapshot(snap);
+                    // A pre-cover requested on the second press may have been waiting for
+                    // this picture; install it on the watcher thread (which owns overlays).
+                    if (intent.PreCoverState == LaunchIntent.PreCoverInstalling)
+                        _watcher.Host?.BeginOnHost(() => TryInstallPreCover(intent, "snapshot-ready"));
+                }
+                finally { Interlocked.Decrement(ref _snapshotCaptures); }
+            }
+        });
+    }
+
+    /// <summary>Keep at most two full-screen snapshots alive (a rapid A→B double launch
+    /// may still need A's shot) and drop shots that are too old for any launch. Called on
+    /// intent append (hook thread) and from the 1s watchdog (watcher thread); Dispose of a
+    /// 2880x1800 bitmap is sub-millisecond and never blocks on the desktop.</summary>
+    private void PruneLaunchSnapshots()
+    {
+        var ring = Volatile.Read(ref _launchRing);
+        var now = Environment.TickCount64;
+        var kept = 0;
+        for (var i = ring.Length - 1; i >= 0; i--)
+        {
+            var it = ring[i];
+            if (it == null) continue;
+            if (it.IsConsumed || now - it.Tick64 > LaunchSnapshotMaxAgeMs)
+            {
+                it.DropSnapshot();
+                continue;
+            }
+            if (it.SnapshotPending) { kept++; continue; }
+            if (it.Snapshot == null) continue;
+            if (kept < 2) kept++;
+            else it.DropSnapshot();
+        }
+    }
+
+    /// <summary>An owned taskbar toggle is not a launch: consume its intent so a later
+    /// desktop shortcut/window cannot be anchored to (or covered by) that click's shot.</summary>
+    private void ConsumeLaunchIntentForPress(long seq)
+    {
+        var ring = Volatile.Read(ref _launchRing);
+        for (var i = ring.Length - 1; i >= 0; i--)
+        {
+            var it = ring[i];
+            if (it == null || it.LastPressSeq != seq) continue;
+            it.TryConsume();
+            it.DropSnapshot();
+            break;
+        }
+    }
+
+    // ------------------------------------------------------------ pre-press cover
+
+    private static IntPtr PreCoverKeyFor(LaunchIntent it) => new(PreCoverSlotBase + it.Seq);
+
+    /// <summary>Watcher thread. Installs the pre-press picture on a hot host BEFORE the
+    /// launch window is visible (second press of a desktop double-click). This is the ONLY
+    /// place a full-screen cover is ever created for an open; every ghost path later can
+    /// only take over this already-installed slot.</summary>
+    private void TryInstallPreCover(LaunchIntent intent, string why)
+    {
+        if (_shuttingDown || !_settings.Enabled) { AbandonPreCover(intent, "disabled"); return; }
+        if (intent.PreCoverState != LaunchIntent.PreCoverInstalling) return;
+        // Double-clicking WinMotion's own desktop icon: the "launch window" is our tray
+        // process, so no window is coming and the cover would freeze the desktop until
+        // the TTL. Skip the cover entirely for our own executable.
+        var itemName = NormName(intent.Source.Name);
+        var ownStem = NormName(Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? ""));
+        if (itemName.Length >= 3 && itemName == ownStem)
+        {
+            AbandonPreCover(intent, "own-exe");
+            return;
+        }
+        // A window already claimed the intent and is visible: anything installed now would
+        // be a picture painted OVER an existing window — the exact late-cover flash.
+        if (intent.IsConsumed) { AbandonPreCover(intent, "intent-taken"); return; }
+        // A window may already exist (CREATE happened) but as long as it is not visible
+        // and has never been seen, a cover installed now is still a TRUE pre-cover.
+        var assigned = intent.AssignedHwnd;
+        if (assigned != IntPtr.Zero
+            && (NativeMethods.IsWindowVisible(assigned)
+                || (_records.TryGetValue(assigned, out var assignedRec) && assignedRec.FirstVisibleAtMs != 0)))
+        {
+            AbandonPreCover(intent, "window-visible");
+            return;
+        }
+        if (!intent.IsLaunchSurface && !intent.IsPendingDesktop)
+        {
+            AbandonPreCover(intent, "not-launch-surface");
+            return;
+        }
+        var now = Environment.TickCount64;
+        var ttl = intent.PreCoverTtlMs;
+        if (now - intent.PreCoverTick64 > ttl) { AbandonPreCover(intent, "expired-before-install"); return; }
+        if (_preCoverIntent != null && !ReferenceEquals(_preCoverIntent, intent))
+            AbandonPreCover(_preCoverIntent, "superseded");
+        var snap = intent.Snapshot;
+        if (snap == null)
+        {
+            if (intent.SnapshotPending) return; // capture completion calls back
+            AbandonPreCover(intent, "no-snapshot");
+            return;
+        }
+        if (now - snap.StartedAtMs > LaunchGhostMaxSnapshotAgeMs)
+        {
+            AbandonPreCover(intent, "snapshot-too-old");
+            return;
+        }
+        // The picture must still describe the screen as it is NOW: anything that showed,
+        // hid, moved or resized after the capture started makes it a stale desktop, and
+        // painting it over the current screen would be a visible rewind. (The cover is
+        // installed at the press, so a window appearing AFTER this check is still later
+        // than the cover — only changes that happened since the shot matter here.)
+        if (snap.StartedAtMs < Volatile.Read(ref _lastScreenChangeAtMs))
+        {
+            AbandonPreCover(intent, "screen-changed");
+            return;
+        }
+        var key = PreCoverKeyFor(intent);
+        // Dedicated topmost cover layer (third host, NOT in the flight pool): a cover
+        // may stay up for seconds while a cold start runs and must not occupy one of
+        // the two hot flight hosts (which then force unrelated flights to share a host).
+        var host = _watcher.CoverHost;
+        if (host == null)
+        {
+            AbandonPreCover(intent, "no-cover-host");
+            return;
+        }
+        // Crop the ACTUAL desktop icon out of the pre-press picture for the icon-lead
+        // layer before the snapshot image is handed to the overlay slot.
+        // Prefer the REAL 32bpp ARGB shell icon the probe fetched off-thread (clean icon
+        // on transparency); only when the shell gave none fall back to cropping the
+        // wallpaper square around it out of the snapshot.
+        var (iconRect, _, _) = intent.Source;
+        if (iconRect.IsValid && !intent.HasLeadIcon)
+        {
+            var dpi = LaunchGeometry.DesktopDpi(TaskbarLocator.DesktopListViewHwnd());
+            var iconSeed = LaunchGeometry.IconSeed(iconRect, intent.Point, true, dpi,
+                LaunchGeometry.DesktopSeedSide(dpi));
+            if (iconSeed.IsValid)
+                intent.SetLeadIcon(snap.CropCover(iconSeed) ?? snap.CropClamped(iconSeed));
+        }
+        var bmp = snap.TakeImage();
+        if (bmp == null)
+        {
+            AbandonPreCover(intent, "snapshot-taken");
+            return;
+        }
+        host.ShowForFlight(IntPtr.Zero, claimed: true);
+        if (!host.InstallGhost(key, bmp, ttl + 400))
+        {
+            bmp.Dispose();
+            AbandonPreCover(intent, "install-failed");
+            return;
+        }
+        if (!intent.MarkPreCoverInstalled(key))
+        {
+            host.ClearGhost(key);
+            return;
+        }
+        _preCoverIntent = intent;
+        _preCoverHost = host;
+        _preCoverInstalledAtMs = now;
+        Interlocked.Increment(ref _preCoversInstalled);
+        Log.Info($"precover installed intent={intent.Seq} key=0x{key.ToInt64():X} kind={why} "
+                 + $"press2Age={now - intent.PreCoverTick64}ms snapAt={snap.StartedAtMs} now={now}");
+        PostOnHost(ttl, () => ExpirePreCover(intent));
+        PostOnHost(1500, () => ExpireCoverIfNoCreate(intent));
+    }
+
+    /// <summary>Watcher thread: nothing at all was created within 1.5s of the press —
+    /// the picture is no longer hiding a launch in progress, so release the desktop.</summary>
+    private void ExpireCoverIfNoCreate(LaunchIntent intent)
+    {
+        if (!ReferenceEquals(_preCoverIntent, intent)) return;
+        if (intent.PreCoverState != LaunchIntent.PreCoverInstalled) return;
+        var pressTick = intent.Tick64;
+        var now = Environment.TickCount64;
+        foreach (var rec in _records.Values)
+        {
+            if (rec.CreatedMs >= pressTick - 20 && rec.CreatedMs <= now) return;
+        }
+        AbandonPreCover(intent, "no-window");
+    }
+
+    /// <summary>Watcher thread: the launch window never appeared within the pre-cover's
+    /// short lifetime. Remove the picture so the desktop is never left frozen.</summary>
+    private void ExpirePreCover(LaunchIntent intent)
+    {
+        if (!ReferenceEquals(_preCoverIntent, intent)) return;
+        if (intent.PreCoverState != LaunchIntent.PreCoverInstalled) return;
+        AbandonPreCover(intent, "ttl-expired");
+    }
+
+    /// <summary>Watcher thread: drops an installed pre-cover (or cancels a pending one)
+    /// and releases its host reference. Safe to call for an intent that is not active.</summary>
+    private void AbandonPreCover(LaunchIntent? intent, string why)
+    {
+        if (intent == null) return;
+        var isActive = ReferenceEquals(_preCoverIntent, intent);
+        if (!isActive)
+        {
+            // A pending request that never got a host: just mark it dead so a late
+            // snapshot completion cannot install it.
+            if (intent.PreCoverState == LaunchIntent.PreCoverInstalling) intent.KillPreCover();
+            return;
+        }
+        var key = intent.PreCoverKey;
+        var host = _preCoverHost;
+        _preCoverIntent = null;
+        _preCoverHost = null;
+        if (host != null && key != IntPtr.Zero)
+        {
+            try { host.ClearGhost(key); host.ParkIdle(); } catch (ObjectDisposedException) { }
+        }
+        intent.KillPreCover();
+        intent.DropLeadIcon();
+        Interlocked.Increment(ref _preCoversAbandoned);
+        Log.Info($"precover cleared intent={intent.Seq} why={why} "
+                 + $"age={Environment.TickCount64 - intent.PreCoverTick64}ms");
+    }
+
+    /// <summary>Watcher thread: hands the already-installed pre-cover to a ghost flight.
+    /// Rebinds the picture from its synthetic slot to the real window and transfers the
+    /// host reference (the flight's Flight.End now balances the AcquireFlightHost done at
+    /// install time). Returns null when no valid pre-cover exists — the caller must then
+    /// fall back to the dim/native path and NEVER install a cover at this point.</summary>
+    private OverlayHost? TakePreCover(LaunchIntent it, IntPtr hwnd, string source, OverlayHost? onto = null)
+    {
+        if (it.PreCoverState != LaunchIntent.PreCoverInstalled) return null;
+        if (!ReferenceEquals(_preCoverIntent, it)) return null;
+        var coverHost = _preCoverHost;
+        var key = it.PreCoverKey;
+        if (coverHost == null || key == IntPtr.Zero) return null;
+        var now = Environment.TickCount64;
+        if (now - it.PreCoverAtMs > it.PreCoverTtlMs + 80)
+        {
+            AbandonPreCover(it, "ghost-after-ttl");
+            return null;
+        }
+        // Move the picture from the dedicated cover layer onto an acquired FLIGHT host:
+        // install the flight host FIRST (both topmost layers show the identical picture
+        // for a frame, so nothing flickers), then drop it from the cover layer and park
+        // that layer. From here on the flight's normal accounting (Flight.End ->
+        // EndFlight -> ParkIdle) owns the host.
+        // PEEK first: the cover layer must stay painted until the flight layer has the
+        // identical picture installed. Taking it off first (TakeGhost repainted the
+        // cover layer with an empty surface) exposed the real window for 1..n frames.
+        var bmp = coverHost.PeekGhost(key);
+        if (bmp == null)
+        {
+            AbandonPreCover(it, "ghost-cover-missing");
+            return null;
+        }
+        var host = onto ?? AcquireFlightHost(true);
+        host.ShowForFlight(hwnd, claimed: true);
+        if (!host.InstallGhost(hwnd, bmp, 4000))
+        {
+            // cover layer still owns the bitmap — do NOT dispose it here
+            if (onto == null) ReleaseFlightHost(host);
+            AbandonPreCover(it, "ghost-reinstall-failed");
+            return null;
+        }
+        coverHost.DetachGhost(key);
+        try { coverHost.ParkIdle(); } catch (ObjectDisposedException) { }
+        _preCoverIntent = null;
+        _preCoverHost = null;
+        it.KillPreCover();
+        Log.Info($"precover->{(onto == null ? "ghost" : "flight")} 0x{hwnd:X} source={source} intent={it.Seq} "
+                 + $"coverAt={_preCoverInstalledAtMs} firstVisibleAt={(Environment.TickCount64)}");
+        return host;
     }
 
     private bool OnPressStarted(DPoint pt)
@@ -1643,59 +2521,155 @@ internal sealed class MotionOrchestrator : IDisposable
         Volatile.Write(ref _lastPressX, (int)pt.X);
         Volatile.Write(ref _lastPressY, (int)pt.Y);
         Volatile.Write(ref _lastPressMs, now64);
+        var fgAtPress = NativeMethods.GetForegroundWindow();
+        Volatile.Write(ref _lastPressFg, fgAtPress);
+        // Caption-button minimize (titlebar minimize button, Win+Down): the shell's own
+        // minimize transition starts before our MINIMIZESTART handler runs, so suppress
+        // it NOW, on the hook thread, where a direct DWM attribute write is cheap.
+        if (s.MinimizeRestoreMode == AppSettings.ModeWinmotion && IsForegroundMinimizeButtonPress(pt, fgAtPress))
+            WindowDimmer.SuppressTransitionsNow(fgAtPress);
         var under = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = (int)pt.X, Y = (int)pt.Y });
         var root = under != IntPtr.Zero ? NativeMethods.GetAncestor(under, NativeMethods.GA_ROOT) : IntPtr.Zero;
         var pressRoot = root != IntPtr.Zero ? root : under;
         Volatile.Write(ref _pressTarget, pressRoot);
+        Volatile.Write(ref _nativePressHwnd, IntPtr.Zero);
+        Volatile.Write(ref _nativePressUntil, 0L);
 
-        // ---- launch intent ring (only launch surfaces are eligible) ----
+        // ---- launch intent ring (only CONFIRMED launch surfaces are eligible) ----
+        // Taskbar presses create an intent for the owned toggle/anchor path. Desktop
+        // presses create one ONLY when the pointer is on the desktop itself; the native
+        // ListView probe then decides whether it really hit an item. Shell surfaces
+        // (task view, Alt+Tab, jump lists, tray overflow, notifications) are never launch
+        // sources — treating every ignored shell class as "desktop" made clicking a
+        // task-view thumbnail paint a desktop snapshot and fly a ghost.
         var onTaskbar = IsPressReallyOnTaskbar(pt);
         var onDesktop = !onTaskbar && PressIsOnDesktop(pt);
-        var shellSurface = !onTaskbar && !onDesktop && pressRoot != IntPtr.Zero
-                           && (WindowFilter.IsIgnoredClass(pressRoot)
-                               || WindowHelpers.GetClassName(pressRoot) is "Progman" or "WorkerW"
-                               or "SHELLDLL_DefView" or "SysListView32");
-        var eligible = onTaskbar || onDesktop || shellSurface;
+        var pressRootClass = pressRoot != IntPtr.Zero ? WindowHelpers.GetClassName(pressRoot) : "";
+        var surfaceTag = onTaskbar ? "taskbar"
+            : onDesktop ? "desktop"
+            : pressRoot != IntPtr.Zero && WindowFilter.IsIgnoredClass(pressRoot) ? "ignored"
+            : "other";
+        var eligible = onTaskbar || onDesktop;
 
         var ring = _launchRing;
         var prev = ring.Length > 0 ? ring[^1] : null;
         var dragX = Math.Max(4, NativeMethods.GetSystemMetrics(NativeMethods.SM_CXDRAG));
         var dragY = Math.Max(4, NativeMethods.GetSystemMetrics(NativeMethods.SM_CYDRAG));
-        var isDbl = eligible && prev != null
+        var isDbl = eligible && prev != null && !prev.IsConsumed
                     && now64 - prev.Tick64 <= (long)NativeMethods.GetDoubleClickTime()
                     && Math.Abs(prev.Point.X - pt.X) <= dragX
                     && Math.Abs(prev.Point.Y - pt.Y) <= dragY
-                    && prev.OnTaskbar == onTaskbar;
-        if (eligible && !isDbl)
+                    && prev.OnTaskbar == onTaskbar
+                    && prev.PressKind == (onTaskbar ? "taskbar" : "desktop");
+        // ANY new left press — on a launch surface OR inside an application — means the
+        // user moved on from an earlier pending launch: drop its cover NOW rather than
+        // wait out a 2.5s cold-start TTL over a frozen desktop. The old check only ran
+        // for presses on taskbar/desktop, so a click into an app left the picture up.
+        // The second press of the SAME double-click (isDbl) keeps the cover alive.
+        // A press still on the desktop while an earlier desktop launch waits for its
+        // window is the user clicking again because "nothing happened yet": it must not
+        // tear the cover down (that was how every slow Explorer window lost its ghost).
+        // Only a press on the taskbar or inside an application means the user moved on.
+        var desktopReclick = !isDbl && onDesktop && prev != null && !prev.IsConsumed
+                             && prev.PressKind == "desktop"
+                             && (prev.PreCoverState == LaunchIntent.PreCoverInstalling
+                                 || prev.PreCoverState == LaunchIntent.PreCoverInstalled);
+        if (desktopReclick && prev != null && prev.Source.Name.Length > 0
+            && TaskbarLocator.TryHitDesktopCached(pt, out _, out var reclickName)
+            && reclickName.Length > 0
+            && !string.Equals(NormName(reclickName), NormName(prev.Source.Name), StringComparison.Ordinal))
+        {
+            // A re-click on a DIFFERENT icon is a new launch, not "still waiting for the
+            // first one": folding it into the old intent made B's window fly out of A's
+            // icon. Only a press on the same item keeps (and extends) the pending launch.
+            desktopReclick = false;
+        }
+        if (desktopReclick && prev != null)
+        {
+            // Fold the re-click into the SAME intent. PressTick stays the original press
+            // (the launched window was created after it); only the newest-press sequence
+            // and anchor follow the click the user just made.
+            prev.LastPressSeq = seq;
+            prev.Point = pt;
+        }
+        if (!isDbl && !desktopReclick)
+        {
+            _watcher.Host?.BeginOnHost(() =>
+            {
+                if (_preCoverIntent != null && _preCoverIntent.LastPressSeq < seq)
+                    AbandonPreCover(_preCoverIntent, "new-press");
+            });
+        }
+        if (eligible && !isDbl && !desktopReclick)
         {
             var intent = new LaunchIntent
             {
                 Point = pt,
                 Tick64 = now64,
+                LastPressTick64 = now64,
                 OnTaskbar = onTaskbar,
                 Seq = Interlocked.Increment(ref _launchSeq),
                 LastPressSeq = seq,
-                PressKind = onTaskbar ? "taskbar" : onDesktop ? "desktop" : "shell",
+                PressKind = onTaskbar ? "taskbar" : "desktop",
                 ForegroundAtPress = NativeMethods.GetForegroundWindow(),
                 SnapshotAtMs = TaskbarLocator.SnapshotAtMs,
             };
-            if (!intent.OnTaskbar && onDesktop) intent.DesktopListView = TaskbarLocator.DesktopListViewHwnd();
+            if (onDesktop)
+            {
+                intent.DesktopListView = TaskbarLocator.DesktopListViewAtPoint(pt);
+                // Synchronous cached desktop index: attribute the press to its real item
+                // NOW so the capture starts at press time, instead of waiting for the
+                // async hit-test probe (already-running windows appear in 30-150ms).
+                if (TaskbarLocator.TryHitDesktopCached(pt, out var cachedRect, out var cachedName))
+                    intent.MarkDesktopItem(cachedRect, cachedName);
+            }
             AppendLaunch(intent);
-            if (onDesktop) ProbeDesktopItem(intent);
+            if (onDesktop)
+            {
+                Log.Info($"press surface={surfaceTag} cls='{pressRootClass}' at ({pt.X:F0},{pt.Y:F0}) "
+                         + $"intent={intent.Seq} item='{intent.Source.Name}' cached={intent.OnDesktop}");
+                // Capture NOW from the cached index: waiting for the async probe (25-144ms
+                // on the native path, and longer when MSAA is busy) lost the race every
+                // time an already-running window appeared in 30-150ms.
+                EnsureLaunchSnapshot(intent);
+                ProbeDesktopItem(intent);
+            }
+            else
+            {
+                if (surfaceTag == "ignored")
+                    Log.Info($"press surface=ignored cls='{pressRootClass}' at ({pt.X:F0},{pt.Y:F0}) rejected=shell-surface");
+                else
+                    Log.Debug($"press surface={surfaceTag} cls='{pressRootClass}' at ({pt.X:F0},{pt.Y:F0}) — not a launch surface");
+            }
         }
         else if (eligible && isDbl && prev != null)
         {
-            // Second press of a double-click: merge into the same intent (update time and
-            // press sequence), never create a second intent and never re-probe.
+            // Second press of a double-click: merge into the same intent. Tick64 stays the
+            // FIRST press (snapshot age is measured from ScreenSnapshot.StartedAtMs); the
+            // second press tick is what expiry/binding ages use from here on.
             prev.LastPressSeq = seq;
-            prev.Tick64 = now64;
+            prev.LastPressTick64 = now64;
             prev.Point = pt;
+            if (!prev.OnTaskbar && prev.PressKind == "desktop" && prev.PreCoverState == LaunchIntent.PreCoverNone)
+            {
+                // Desktop double-click: ask for the pre-press cover NOW, before the shell
+                // has even received the second press and long before any window can exist.
+                prev.TryBeginPreCover(now64, DefaultPreCoverTtlMs);
+                var intent = prev;
+                _watcher.Host?.BeginOnHost(() =>
+                {
+                    if (intent.IsConsumed) return;
+                    if (intent.Snapshot == null && !intent.SnapshotPending) EnsureLaunchSnapshot(intent);
+                    TryInstallPreCover(intent, "press2");
+                });
+            }
         }
         // Clicks inside an application are NOT launch surfaces: they never enter the
         // ring and never overwrite the press that actually launched a window.
 
         _pendingHwnd = IntPtr.Zero;
         _pendingGroup = false;
+        _pendingGroupMembers = null;
 
         if (s.MinimizeRestoreMode != AppSettings.ModeWinmotion) return false;
         if (NativeMethods.AnyModifierDown()) return false;
@@ -1729,23 +2703,95 @@ internal sealed class MotionOrchestrator : IDisposable
             return false;
         }
         var snapAt = TaskbarLocator.SnapshotAtMs;
-        if (!RouteFreshness.Accept(row.SnapshotAtMs, snapAt, row.BuiltAtMs, now64,
-                Volatile.Read(ref _layoutDirtyAt), out var staleWhy))
+        // Snapshot generation read BEFORE the row table can be replaced under us by
+        // the snapshot worker (row built from the previous, snapAt from the next) used
+        // to produce a phantom "generation" staleness; if they disagree, re-read once.
+        if (routes.Length > 0 && row.SnapshotAtMs != snapAt && row.Rect.IsValid)
         {
-            Interlocked.Increment(ref _staleRoutingNative);
-            Log.Info($"press ({pt.X:F0},{pt.Y:F0}): stale routing ({staleWhy}, "
-                     + $"age={now64 - Math.Min(row.SnapshotAtMs, row.BuiltAtMs)}ms, "
-                     + $"dirty={Volatile.Read(ref _layoutDirtyAt) - row.SnapshotAtMs}ms) — native");
-            return false;
+            var retryRoutes = _routes;
+            for (var i = 0; i < retryRoutes.Length; i++)
+            {
+                var r = retryRoutes[i];
+                if (pt.X < r.Rect.X || pt.X >= r.Rect.Right || pt.Y < r.Rect.Y || pt.Y >= r.Rect.Bottom) continue;
+                row = r;
+                break;
+            }
+            snapAt = TaskbarLocator.SnapshotAtMs;
+        }
+        var stale = !RouteFreshness.Accept(row.SnapshotAtMs, snapAt, row.BuiltAtMs, now64,
+            Volatile.Read(ref _layoutDirtyAt), out var staleWhy,
+            RouteFreshness.CleanTtl(TaskbarLocator.LastPassMs));
+        if (stale && staleWhy == "generation"
+            && TaskbarLocator.TryGetButtonAt(pt, out var snapBtn)
+            && snapBtn.Name == row.Name && snapBtn.Hwnd == row.Hwnd
+            && Math.Abs(snapBtn.Rect.X - row.Rect.X) < 0.5 && Math.Abs(snapBtn.Rect.Y - row.Rect.Y) < 0.5
+            && Math.Abs(snapBtn.Rect.W - row.Rect.W) < 0.5 && Math.Abs(snapBtn.Rect.H - row.Rect.H) < 0.5)
+        {
+            // Only the generation stamp advanced (a newer snapshot replaced the bundle
+            // before the watcher republished the route rows). Same button, same rect,
+            // same window in the live snapshot = the row is fresh for this press.
+            stale = false;
+            row = row with { SnapshotAtMs = snapAt };
+        }
+        if (stale)
+        {
+            // An AGE-only expiry of an owned row is not evidence that anything changed:
+            // the routing table is refreshed on every layout event and an idle pass can
+            // sit between 1.2s and 3s. The live iconic/visible/foreground state is
+            // re-read by ApplyOwnedToggle anyway, so continue only when the window still
+            // looks like one we would own right now.
+            var liveRowOwn = staleWhy == "age" && row.Own && row.Hwnd != IntPtr.Zero
+                             && NativeMethods.IsWindow(row.Hwnd)
+                             && (NativeMethods.IsIconic(row.Hwnd)
+                                 || (NativeMethods.IsWindowVisible(row.Hwnd)
+                                     && row.Hwnd != NativeMethods.GetForegroundWindow()))
+                             && TaskbarLocator.TryGetButtonAt(pt, out var liveBtn)
+                             && liveBtn.Name == row.Name;
+            if (liveRowOwn)
+            {
+                Log.Info($"press ({pt.X:F0},{pt.Y:F0}): routing '{row.Name}' expired by age "
+                         + $"({now64 - Math.Min(row.SnapshotAtMs, row.BuiltAtMs)}ms) — owned live, re-validating");
+            }
+            else
+            {
+                Interlocked.Increment(ref _staleRoutingNative);
+                Log.Info($"press ({pt.X:F0},{pt.Y:F0}): stale routing '{row.Name}' ({staleWhy}, "
+                         + $"age={now64 - Math.Min(row.SnapshotAtMs, row.BuiltAtMs)}ms, "
+                         + $"dirty={Volatile.Read(ref _layoutDirtyAt) - row.SnapshotAtMs}ms) — native");
+                MarkNativeTaskbarPress(row.Hwnd);
+                return false;
+            }
         }
         if (!row.Own || row.Hwnd == IntPtr.Zero)
         {
-            Log.Debug($"press ({pt.X:F0},{pt.Y:F0}): button '{row.Name}' is native (own={row.Own})");
+            Log.Info($"press ({pt.X:F0},{pt.Y:F0}): button '{row.Name}' is native (own={row.Own}, hwnd=0x{row.Hwnd:X})");
+            // A native dock click that will LAUNCH (pinned, no window yet) or SHOW a
+            // hidden window (the app hid itself; not iconic) is still a launch surface:
+            // Explorer acts on RELEASE, so a cover requested now is necessarily earlier
+            // than the window's first visible frame. Group buttons (the shell picker)
+            // are never pre-covered.
+            if (onTaskbar && !row.Group)
+            {
+                // Any button advertising running windows is a switch, not a launch: it must
+                // never take a screenshot or install a cover. Only a button with zero
+                // running windows (pinned, not running) is a launch surface.
+                var running = row.WindowCount > 0 || TaskbarLocator.ButtonWindowCount(row.Name) > 0;
+                if (!running)
+                {
+                    var ttl = DefaultPreCoverTtlMs;
+                    var pressSeq = seq;
+                    var pressPt = pt;
+                    var pressRow = row;
+                    _watcher.Host?.BeginOnHost(() => PreCoverTaskbarPress(pressPt, pressRow, pressSeq, ttl));
+                }
+            }
+            MarkNativeTaskbarPress(row.Hwnd);
             return false;
         }
         if (!onTaskbar)
         {
-            Log.Debug($"press ({pt.X:F0},{pt.Y:F0}): live root under the pointer is not the taskbar — native");
+            Log.Info($"press ({pt.X:F0},{pt.Y:F0}): live root under the pointer is not the taskbar ('{row.Name}') — native");
+            MarkNativeTaskbarPress(row.Hwnd);
             return false;
         }
 
@@ -1771,9 +2817,121 @@ internal sealed class MotionOrchestrator : IDisposable
         _pendingHwnd = row.Hwnd;
         _pendingButton = row.Rect;
         _pendingGroup = row.Group;
+        _pendingGroupMembers = row.GroupMembers;
+        // The anchor this gesture answers to is THIS press — never whatever press
+        // happens to be the latest when the release arrives on the watcher thread.
+        _pendingAnchorPoint = pt;
+        _pendingAnchorTick = now64;
+        _pendingGestureSeq = seq;
         Volatile.Write(ref _pressAnchorTick, now64);
         Log.Debug($"press 0x{row.Hwnd:X}: owning toggle ({row.Name}, own={row.Own}, group={row.Group}) — decided on release");
+        // This press is a WinMotion toggle, not an app launch; its snapshot/intent must
+        // not be available to a later CREATE or foreground activation.
+        ConsumeLaunchIntentForPress(seq);
+        // Hide Explorer's hover preview NOW (at press, not after release): otherwise the
+        // card stays over the icon for the first ~150ms of the flight.
+        var pressRect = row.Rect;
+        _watcher.Host?.BeginOnHost(() =>
+        {
+            _trayPreviewButton = pressRect;
+            HideTaskbarPreviewPopups(pressRect);
+        });
         return true;
+    }
+
+    /// <summary>True when the press lands on the minimize button of the current
+    /// foreground window's caption (titlebar minimize / Win+Down path).</summary>
+    private static bool IsForegroundMinimizeButtonPress(DPoint pt, IntPtr fg)
+    {
+        try
+        {
+            if (fg == IntPtr.Zero || !NativeMethods.IsWindow(fg) || NativeMethods.IsIconic(fg)) return false;
+            NativeMethods.GetWindowThreadProcessId(fg, out var fgPid);
+            if (fgPid == Environment.ProcessId) return false;
+            var style = NativeMethods.GetWindowLong(fg, NativeMethods.GWL_STYLE);
+            if ((style & NativeMethods.WS_SYSMENU) == 0 || (style & NativeMethods.WS_MINIMIZEBOX) == 0)
+                return false;
+            if (!NativeMethods.GetWindowRect(fg, out var r)) return false;
+            var dpi = NativeMethods.GetDpiForWindow(fg);
+            if (dpi <= 0) dpi = 96;
+            var bw = 46.0 * dpi / 96.0;
+            var bh = 32.0 * dpi / 96.0;
+            var left = r.Right - bw * 3;
+            var right = r.Right - bw * 2;
+            return pt.X >= left && pt.X < right && pt.Y >= r.Top && pt.Y < r.Top + bh;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Watcher thread. Prepares a pre-press cover for a taskbar click that the
+    /// shell will handle (launch a pinned app, or show a window the app hid). The press
+    /// already created its ring intent; this promotes it to a measured TaskbarButton
+    /// launch surface and asks for the snapshot + cover BEFORE the shell acts on the
+    /// release. Nothing is installed here unless the picture is ready and still current
+    /// (see TryInstallPreCover).</summary>
+    private void PreCoverTaskbarPress(DPoint pt, RouteRow row, long seq, int ttlMs)
+    {
+        if (_shuttingDown || !_settings.Enabled) return;
+        // Defense in depth: even if a stale route reached here, a button that advertises
+        // running windows is a toggle and must never capture the screen or install a cover.
+        if (row.WindowCount > 0 || TaskbarLocator.ButtonWindowCount(row.Name) > 0)
+        {
+            Log.Info($"precover taskbar skipped seq={seq} button='{row.Name}' count={row.WindowCount} (running window → toggle)");
+            return;
+        }
+        var latest = Volatile.Read(ref _pressSeq);
+        if (seq != latest)
+        {
+            Log.Info($"precover taskbar skipped seq={seq} (newer press {latest} already moved on)");
+            return;
+        }
+        var ring = Volatile.Read(ref _launchRing);
+        LaunchIntent? target = null;
+        for (var i = ring.Length - 1; i >= 0; i--)
+        {
+            var it = ring[i];
+            if (it == null || it.IsConsumed) continue;
+            if (it.LastPressSeq == seq) { target = it; break; }
+        }
+        if (target == null)
+        {
+            Log.Info($"precover taskbar skipped seq={seq}: no launch intent in the ring");
+            return;
+        }
+        target.RouteRect = row.Rect;
+        target.RouteName = row.Name;
+        target.RouteHwnd = row.Hwnd;
+        target.MarkTaskbarButton(row.Rect, row.Name);
+        if (!target.TryBeginPreCover(Environment.TickCount64, ttlMs)) return;
+        if (target.Snapshot == null && !target.SnapshotPending) EnsureLaunchSnapshot(target);
+        TryInstallPreCover(target, "taskbar-press");
+        Log.Info($"precover taskbar requested intent={target.Seq} seq={seq} button='{row.Name}' "
+                 + $"rect=({row.Rect.X:F0},{row.Rect.Y:F0} {row.Rect.W:F0}x{row.Rect.H:F0}) ttl={ttlMs}ms");
+        // A launch we could not pair by identity: remember which exe came forward
+        // ~700ms after the click so later snapshots pair this button exactly.
+        if (TaskbarLocator.ButtonWindowCount(row.Name) == 0)
+        {
+            var buttonName = row.Name;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(700).ConfigureAwait(false);
+                try
+                {
+                    var fg = NativeMethods.GetForegroundWindow();
+                    if (fg == IntPtr.Zero || !NativeMethods.IsWindow(fg)) return;
+                    var exe = WindowHelpers.GetExePath(fg);
+                    if (!string.IsNullOrEmpty(exe)) TaskbarLocator.LearnButtonExe(buttonName, exe);
+                }
+                catch { }
+            });
+        }
+    }
+
+    private void MarkNativeTaskbarPress(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        Volatile.Write(ref _nativePressHwnd, hwnd);
+        Volatile.Write(ref _nativePressUntil, Environment.TickCount64 + 600);
     }
 
     /// <summary>
@@ -1784,6 +2942,7 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         _pendingHwnd = IntPtr.Zero;
         _pendingGroup = false;
+        _pendingGroupMembers = null;
         _pendingButton = default;
     }
 
@@ -1796,30 +2955,41 @@ internal sealed class MotionOrchestrator : IDisposable
         var hwnd = _pendingHwnd;
         var button = _pendingButton;
         var group = _pendingGroup;
+        var groupMembers = _pendingGroupMembers;
         _pendingHwnd = IntPtr.Zero;
         _pendingGroup = false;
+        _pendingGroupMembers = null;
         _pendingButton = default;
         if (hwnd == IntPtr.Zero) return;
         if (!NativeMethods.IsWindow(hwnd))
         {
-            Log.Debug($"release 0x{hwnd:X}: window is gone — toggle dropped");
+            // Native would also do nothing (the window is gone); still record it in the
+            // normal log — press and release were both swallowed, so a click that
+            // produced no visible result must be explainable without --verbose.
+            Interlocked.Increment(ref _releasedDropped);
+            Log.Info($"release 0x{hwnd:X}: window is gone — swallowed press dropped (native parity)");
             return;
         }
         if (!button.Contains(pt, 8))
         {
-            Log.Debug($"release 0x{hwnd:X}: released outside the button — toggle cancelled");
+            Interlocked.Increment(ref _releasedDropped);
+            Log.Info($"release 0x{hwnd:X}: released outside the button — drag-off cancels the toggle (native parity)");
             return;
         }
+        // A cover that appeared over the taskbar after the press does NOT cancel a click
+        // Windows would have completed: Explorer holds mouse capture on its pressed button
+        // and toggles regardless. Dropping the gesture here evaporated the click entirely
+        // (press AND release swallowed, nothing toggled).
         if (!IsPressReallyOnTaskbar(pt))
-        {
-            Log.Debug($"release 0x{hwnd:X}: the taskbar is covered now — toggle dropped");
-            return;
-        }
+            Log.Debug($"release 0x{hwnd:X}: the taskbar is covered now — still honouring the owned toggle");
 
         // ONE entry point on the watcher thread: flip Desired exactly once and reconcile
         // against the live phase/visual. The direction is never taken from the press.
+        var anchorPt = _pendingAnchorPoint;
+        var anchorTick = _pendingAnchorTick;
+        var gestureAtPress = _pendingGestureSeq;
         var host = _watcher.Host;
-        if (host != null && host.BeginOnHost(() => ApplyOwnedToggle(hwnd, button, group))) return;
+        if (host != null && host.BeginOnHost(() => ApplyOwnedToggle(hwnd, button, group, anchorPt, anchorTick, gestureAtPress, groupMembers))) return;
 
         // The host is gone: the click was swallowed, so honour it natively off this thread.
         ThreadPool.QueueUserWorkItem(_ =>
@@ -1835,19 +3005,27 @@ internal sealed class MotionOrchestrator : IDisposable
     }
 
     /// <summary>Watcher thread: one owned click = one Desired flip = one reconcile.</summary>
-    private void ApplyOwnedToggle(IntPtr hwnd, DRect button, bool group)
+    private void ApplyOwnedToggle(IntPtr hwnd, DRect button, bool group,
+        DPoint anchorPoint = default, long anchorTick = 0, long gestureAtPress = 0,
+        IntPtr[]? groupMembers = null)
     {
         if (_shuttingDown || !_settings.Enabled)
         {
             NativeApplyDesired(hwnd, !NativeMethods.IsIconic(hwnd));
             return;
         }
-        if (!NativeMethods.IsWindow(hwnd) || !_records.TryGetValue(hwnd, out var rec))
+        if (!NativeMethods.IsWindow(hwnd))
         {
             NativeApplyDesired(hwnd, !NativeMethods.IsIconic(hwnd));
             return;
         }
+        var rec = GetOrAddRecord(hwnd);
         if (button.IsValid) rec.LastTaskbarIconRect = button;
+        // Grouped button: remember the rest of the group so the landing brings them
+        // forward together with the chosen (most recently used) member.
+        rec.GroupPeers = group && groupMembers is { Length: > 1 }
+            ? Array.FindAll(groupMembers, h => h != hwnd && h != IntPtr.Zero)
+            : null;
         var iconic = NativeMethods.IsIconic(hwnd);
         // Stable state: replay Desired from the OBSERVABLE state before flipping. A lost
         // MINIMIZEEND, an app hiding/showing itself, or a shell restore left Desired stale
@@ -1869,16 +3047,143 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.Epoch++;
         rec.ClickCount++;
         rec.ClaimAnchorRect = button;
-        rec.ClaimAnchorPoint = new DPoint(Volatile.Read(ref _lastPressX), Volatile.Read(ref _lastPressY));
-        rec.ClaimAnchorTick = Volatile.Read(ref _pressAnchorTick);
-        rec.Desired = ToggleModel.Next(rec.Desired);
+        if (anchorPoint != default) rec.ClaimAnchorPoint = anchorPoint;
+        else rec.ClaimAnchorPoint = new DPoint(Volatile.Read(ref _lastPressX), Volatile.Read(ref _lastPressY));
+        rec.ClaimAnchorTick = anchorTick != 0 ? anchorTick : Volatile.Read(ref _pressAnchorTick);
+        if (gestureAtPress != 0) rec.ClaimGestureAtStart = gestureAtPress;
+        // A dock click on a VISIBLE BACKGROUND window is "bring it to me", not a toggle:
+        // the shell would have activated it, and the old code did not even own the click.
+        // Keep Desired = Visible so Reconcile runs the controlled activation flight.
+        var visibleBackground = !iconic && NativeMethods.IsWindowVisible(hwnd)
+                                && NativeMethods.GetForegroundWindow() != hwnd;
+        if (visibleBackground) rec.Desired = DesiredState.Visible;
+        else rec.Desired = ToggleModel.Next(rec.Desired);
+        if (rec.Desired != DesiredState.Visible) rec.GroupPeers = null;
         Log.Info($"gesture 0x{hwnd:X}: click#{rec.ClickCount} prior={prior} desired={rec.Desired} "
                  + $"phase={ToggleModel.PhaseOf(rec.Animating, rec.Landing, rec.FlightKind)} "
                  + $"iconic={iconic} anim={rec.Animating}/{rec.FlightKind} landing={rec.Landing} "
                  + $"epoch={rec.Epoch} click=({rec.ClaimAnchorPoint.X:F0},{rec.ClaimAnchorPoint.Y:F0}) "
                  + $"group={group} routeAge={TaskbarLocator.SnapshotAgeMs}ms");
         Reconcile(rec);
+        // Only suppress the hover preview when a flight actually started (or a primed
+        // copy is waiting): hiding it unconditionally flashed the popup off and on when
+        // no animation followed the click.
+        if (button.IsValid && (rec.Animating || rec.Primed || rec.Landing
+            || rec.FlightKind != FlightNone || rec.LandingThumb != IntPtr.Zero))
+            BeginTaskbarPreviewSuppression(button);
         PublishRoutes();
+    }
+
+    /// <summary>Watcher thread. Starts hiding Explorer's hover-preview popup above the
+    /// clicked taskbar button until the flight lands (bounded by a 3s deadline).</summary>
+    private void BeginTaskbarPreviewSuppression(DRect button)
+    {
+        if (!button.IsValid) return;
+        var gen = ++_trayPreviewGen;
+        _trayPreviewButton = button;
+        _trayPreviewDeadlineMs = Environment.TickCount64 + 3000;
+        HideTaskbarPreviewPopups(button);
+        PostOnHost(40, () => MaintainTaskbarPreviewSuppression(gen));
+    }
+
+    private void MaintainTaskbarPreviewSuppression(int gen)
+    {
+        if (gen != _trayPreviewGen || _shuttingDown) return;
+        var active = Environment.TickCount64 < _trayPreviewDeadlineMs && AnyTaskbarFlightActive();
+        if (active)
+        {
+            // A preview that appeared after the press (or was recreated by the shell)
+            // must not land on top of the copy mid-flight.
+            HideTaskbarPreviewPopups(_trayPreviewButton);
+            PostOnHost(50, () => MaintainTaskbarPreviewSuppression(gen));
+            return;
+        }
+        RestoreTaskbarPreviewPopups();
+    }
+
+    private bool AnyTaskbarFlightActive()
+    {
+        foreach (var kv in _records)
+        {
+            var r = kv.Value;
+            if (r.Animating || r.Landing || r.Primed || r.LandingThumb != IntPtr.Zero) return true;
+        }
+        return false;
+    }
+
+    private void HideTaskbarPreviewPopups(DRect button)
+    {
+        if (!button.IsValid) return;
+        try
+        {
+            _ = NativeMethods.EnumWindows((h, l) =>
+            {
+                try
+                {
+                    if (!NativeMethods.IsWindowVisible(h)) return true;
+                    if (!string.Equals(WindowHelpers.GetClassName(h), "Xaml_WindowedPopupClass",
+                            StringComparison.Ordinal)) return true;
+                    if (!OwnedByShellTray(h)) return true;
+                    if (!NativeMethods.GetWindowRect(h, out var r)) return true;
+                    var popup = DRect.From(r);
+                    if (!popup.IsValid) return true;
+                    // Above the clicked button (horizontal overlap, bottom close to its top).
+                    if (popup.Right <= button.X || popup.X >= button.Right) return true;
+                    if (popup.Bottom > button.Y + 12 || popup.Bottom < button.Y - 800) return true;
+                    if (_hiddenTrayPreviews.Add(h))
+                        _ = NativeMethods.ShowWindowAsync(h, 0 /* SW_HIDE */);
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch (Exception ex) { Log.Debug($"taskbar preview hide failed: {ex.Message}"); }
+    }
+
+    private static bool OwnedByShellTray(IntPtr hwnd)
+    {
+        try
+        {
+            var owner = NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER);
+            for (var i = 0; i < 8 && owner != IntPtr.Zero; i++)
+            {
+                var cls = WindowHelpers.GetClassName(owner);
+                if (cls is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return true;
+                var next = NativeMethods.GetWindow(owner, NativeMethods.GW_OWNER);
+                if (next == owner) break;
+                owner = next;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private void RestoreTaskbarPreviewPopups(bool requireCursorOnButton = true)
+    {
+        if (_hiddenTrayPreviews.Count == 0) return;
+        // The pointer already left the button: Explorer closed the preview itself, so
+        // showing it again would plant a stale card over the desktop.
+        if (requireCursorOnButton && _trayPreviewButton.IsValid)
+        {
+            if (!NativeMethods.GetCursorPos(out var cp)
+                || cp.X < _trayPreviewButton.X || cp.X >= _trayPreviewButton.Right
+                || cp.Y < _trayPreviewButton.Y || cp.Y >= _trayPreviewButton.Bottom)
+            {
+                _hiddenTrayPreviews.Clear();
+                return;
+            }
+        }
+        foreach (var h in _hiddenTrayPreviews)
+        {
+            if (!NativeMethods.IsWindow(h)) continue;
+            // A destroyed popup's handle can be recycled by another window: only show
+            // the same Explorer hover preview again.
+            if (!string.Equals(WindowHelpers.GetClassName(h), "Xaml_WindowedPopupClass",
+                    StringComparison.Ordinal)) continue;
+            if (!OwnedByShellTray(h)) continue;
+            _ = NativeMethods.ShowWindowAsync(h, NativeMethods.SW_SHOWNOACTIVATE);
+        }
+        _hiddenTrayPreviews.Clear();
     }
 
     /// <summary>Replays Desired from live state while no gesture owns the window.</summary>
@@ -1947,8 +3252,16 @@ internal sealed class MotionOrchestrator : IDisposable
         {
             rec.Minimized = false;
             // The user asked for this window and it is ALREADY visible (background):
-            // clearing the flag and returning was the silent swallowed click. Put it on
-            // top and activate it — the same thing the shell would have done.
+            // clearing the flag and returning was the silent swallowed click. The user's
+            // dock click must FLY the copy out of the clicked icon and, once the copy has
+            // landed and gone, raise + activate the window (same visual language as a
+            // restore). Fall back to a plain raise + activate when no flight can start.
+            var bgRect = WindowHelpers.GetVisibleRect(hwnd);
+            if (!bgRect.IsValid && _rects.TryGetVisible(hwnd, out var cachedTo) && cachedTo.IsValid) bgRect = cachedTo;
+            if (!bgRect.IsValid) bgRect = rec.LastVisibleRect;
+            var bgIcon = rec.LastTaskbarIconRect;
+            if (!bgIcon.IsValid) TaskbarLocator.TryGetIconForWindow(hwnd, out bgIcon);
+            if (bgRect.IsValid && StartActivateFromIcon(rec, bgIcon, bgRect)) return;
             ActivateUserIntent(hwnd, rec);
             return;
         }
@@ -1991,6 +3304,7 @@ internal sealed class MotionOrchestrator : IDisposable
     /// </summary>
     private void StartOwnedMinimize(WindowRecord rec)
     {
+        rec.GhostPassive = false;
         var hwnd = rec.Hwnd;
         var s = _settings;
         var iconRect = rec.LastTaskbarIconRect;
@@ -2012,18 +3326,14 @@ internal sealed class MotionOrchestrator : IDisposable
         }
         rec.LastVisibleRect = from;
 
-        var parked = _parkedHwnd == hwnd && _parkedThumb != IntPtr.Zero;
-        var parkedRect = _parkedRect;
-        IntPtr thumb;
-        if (parked)
+        // The pre-parked copy lives on the SEPARATE park layer; a thumbnail belongs to
+        // the host that registered it, so the flight registers fresh pixels on its own hot
+        // layer (at the same rectangle, while the real window still covers the gap).
+        UnparkCopy();
+        var host = AcquireFlightHost(true);
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
         {
-            thumb = _parkedThumb;
-            _parkedThumb = IntPtr.Zero;
-            _parkedHwnd = IntPtr.Zero;
-            _parkedRect = default;
-        }
-        else if (!TryRegisterThumbnail(hwnd, out thumb))
-        {
+            ReleaseFlightHost(host);
             NativeApplyDesired(hwnd, false);
             return;
         }
@@ -2037,15 +3347,16 @@ internal sealed class MotionOrchestrator : IDisposable
             To = FitInside(iconRect, from.W / Math.Max(1.0, from.H)),
             DurationMs = DurationOf(s.MinimizeDurationMs),
             Curve = s.OpenCurveKind,
-            Overshoot = 0.0,
+            Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
             StartOpacity = 1.0,
-            EndOpacity = 0.0,
+            EndOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0),
             FadeInFraction = 0,
+            FadeOutFraction = 0.06,
             FadeOutStartFraction = 1.0,
+            Mirror = true,
         };
-        var alreadyPrimed = parked && RectDelta(parkedRect, from) <= 24;
         Flight flight;
-        try { flight = PrimeFlight(thumb, spec, alreadyPrimed); }
+        try { flight = PrimeFlight(host, thumb, spec); }
         catch (Exception ex)
         {
             Log.Debug($"minimize owned 0x{hwnd:X}: prime failed ({ex.Message}) — native");
@@ -2062,6 +3373,8 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.OpenSpec = spec;
         rec.FlightKind = FlightMinimize;
         rec.FlightRelease = flight.End;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
         rec.DimOk = false;
         rec.Minimized = true;
         rec.Desired = DesiredState.Minimized;
@@ -2071,13 +3384,14 @@ internal sealed class MotionOrchestrator : IDisposable
         // the shrink while an async SW_MINIMIZE is still queued let the shrinking copy and
         // the still-visible window diverge — the "闪/重影".
         rec.SelfMinimizeReq = ++_selfReqSeq;
-        if (alreadyPrimed) _watcher.Host?.ShowForFlight(hwnd, true);
-        ShowGuarded(hwnd, NativeMethods.SW_MINIMIZE);
-        var wait = System.Diagnostics.Stopwatch.StartNew();
-        while (wait.ElapsedMilliseconds < 32 && !NativeMethods.IsIconic(hwnd) && NativeMethods.IsWindowVisible(hwnd))
-            Thread.Sleep(2);
-        if (!NativeMethods.IsIconic(hwnd) && NativeMethods.IsWindowVisible(hwnd))
-            Log.Debug($"minimize owned 0x{hwnd:X}: still visible {wait.ElapsedMilliseconds}ms after SW_MINIMIZE — starting under the identical copy");
+        // NEVER a synchronous ShowWindow here: it is a cross-thread SENT call and this is
+        // the watcher thread. Async + the bounded IsIconic poll already below reaches the
+        // same "hidden under the copy" check without letting a busy app stall us.
+        _ = NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_MINIMIZE);
+        ConfirmMinimizeAsync(rec, hwnd, rec.SelfMinimizeReq, "owned");
+        // No busy-wait: the copy covers the window while the async hide lands (the
+        // landing/reveal polls Iconic when it matters). Spinning here blocked the
+        // watcher thread for up to 32ms per minimize.
 
         rec.Animating = true;
         rec.AnimStartedMs = Environment.TickCount64;
@@ -2094,7 +3408,9 @@ internal sealed class MotionOrchestrator : IDisposable
             WindowDimmer.LiftTransitionsAsync(hwnd);
             rec.TransitionsSuppressed = false;
             rec.TransitionLiftDueMs = 0;
-            Log.Info($"flight min 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms");
+            if (rec.FlightHost == host) rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
+            Log.Info($"flight min 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X}");
             PublishRoutes();
         });
         rec.Primed = false;
@@ -2120,6 +3436,7 @@ internal sealed class MotionOrchestrator : IDisposable
         var spec = rec.LandingSpec;
         var release = rec.LandingRelease;
         rec.LandingGen++;          // invalidate every landing continuation
+        rec.GhostPassive = false;  // a reversed landing is a new, active gesture
         rec.Landing = false;
         rec.LandingThumb = IntPtr.Zero;
         rec.LandingSpec = null;
@@ -2135,7 +3452,7 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.Desired = DesiredState.Minimized;
         if (spec == null)
         {
-            _watcher.Host?.ClearFreeze(hwnd);
+            ClearFreezeAllHosts(hwnd);
             NativeApplyDesired(hwnd, false);
             return;
         }
@@ -2153,7 +3470,7 @@ internal sealed class MotionOrchestrator : IDisposable
         var started = StartMinimizeFrom(rec, from, icon, thumb, carry, opacity);
         if (!started)
         {
-            _watcher.Host?.ClearFreeze(hwnd);
+            ClearFreezeAllHosts(hwnd);
             NativeApplyDesired(hwnd, false);
             return;
         }
@@ -2161,15 +3478,29 @@ internal sealed class MotionOrchestrator : IDisposable
         {
             rec.SelfMinimizeReq = ++_selfReqSeq;
             ShowGuarded(hwnd, NativeMethods.SW_MINIMIZE);
+            ConfirmMinimizeAsync(rec, hwnd, rec.SelfMinimizeReq, "landing-reverse");
         }
         // Drop the frozen cover once the live copy owns the window (one beat after the
-        // collapse started) or the window is already iconic.
-        PostOnHost(16, () =>
+        // collapse started) or the window is already iconic. Poll every 16ms until the
+        // window is actually iconic or the flight ends — the async SW_MINIMIZE may land
+        // a few frames later, and the old one-shot check left the full-size freeze
+        // standing behind the shrinking copy for the rest of the flight.
+        PostOnHost(16, PollLandingFreezeDrop);
+
+        void PollLandingFreezeDrop()
         {
-            if (rec.Animating && rec.FlightKind == FlightMinimize
-                && (NativeMethods.IsIconic(hwnd) || !NativeMethods.IsWindowVisible(hwnd)))
-                _watcher.Host?.ClearFreeze(hwnd);
-        });
+            if (!rec.Animating || rec.FlightKind != FlightMinimize) return;
+            if (NativeMethods.IsIconic(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
+            {
+                ClearFreezeAllHosts(hwnd);
+                return;
+            }
+            if (rec.OpenSpec is { FramesPushed: > 0 }
+                || Environment.TickCount64 - rec.AnimStartedMs > 30)
+                ClearFreezeAllHosts(hwnd); // live copy is already the visible cover
+            else
+                PostOnHost(16, PollLandingFreezeDrop);
+        }
         Log.Debug($"landing 0x{hwnd:X}: click during hand-over — reversing the copy to the icon");
         PublishRoutes();
     }
@@ -2240,6 +3571,59 @@ internal sealed class MotionOrchestrator : IDisposable
     }
 
     /// <summary>
+    /// Follows up an asynchronous SW_MINIMIZE until the window is actually iconic.
+    /// Checks at 4/16/48/120/250/450ms; each miss re-sends the request. From the fourth
+    /// check on a background thread issues one synchronous ShowWindow (never on the
+    /// watcher thread). Any newer minimize request, or a closed window, ends the
+    /// follow-up; a final miss is logged at Error.
+    /// </summary>
+    private void ConfirmMinimizeAsync(WindowRecord rec, IntPtr hwnd, long requestSeq, string origin)
+    {
+        var host = _watcher.Host;
+        if (host == null) return;
+        int[] checks = { 4, 16, 48, 120, 250, 450 };
+        var prev = 0;
+        void Schedule(int i)
+        {
+            if (i >= checks.Length) return;
+            var delay = checks[i] - prev;
+            prev = checks[i];
+            _ = Task.Delay(delay).ContinueWith(_ =>
+            {
+                try { host.BeginOnHost(() => Check(i)); } catch { }
+            }, TaskScheduler.Default);
+        }
+        void Check(int i)
+        {
+            if (rec.SelfMinimizeReq != requestSeq) return;
+            if (!NativeMethods.IsWindow(hwnd)) return;
+            if (NativeMethods.IsIconic(hwnd)) return;
+            _ = NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_MINIMIZE);
+            if (i == 3)
+            {
+                var h = hwnd;
+                Log.Debug($"minimize {origin} 0x{hwnd:X}: not iconic at {checks[i]}ms — synchronous retry");
+                try
+                {
+                    _ = Task.Run(() =>
+                    {
+                        if (NativeMethods.IsWindow(h) && !NativeMethods.IsIconic(h))
+                            _ = NativeMethods.ShowWindow(h, NativeMethods.SW_MINIMIZE);
+                    });
+                }
+                catch { }
+            }
+            if (i == checks.Length - 1)
+            {
+                Log.Error($"minimize {origin} 0x{hwnd:X}: window still not iconic after {checks[i]}ms");
+                return;
+            }
+            Schedule(i + 1);
+        }
+        Schedule(0);
+    }
+
+    /// <summary>
     /// ShowWindow, except it cannot wedge the caller.
     ///
     /// ShowWindow is a SYNCHRONOUS cross-thread call: on a window whose owner is not
@@ -2253,33 +3637,20 @@ internal sealed class MotionOrchestrator : IDisposable
     /// </summary>
     private static void ShowGuarded(IntPtr hwnd, int cmd)
     {
+        // NEVER synchronous: ShowWindow is a cross-thread SENT call and every caller
+        // runs on the watcher thread (one frozen owner stalled every pointer/anim
+        // event on the machine). Visibility is verified by the existing poll loops.
         if (!NativeMethods.IsWindow(hwnd)) return;
-        if (NativeMethods.IsHungAppWindow(hwnd))
-        {
-            _ = NativeMethods.ShowWindowAsync(hwnd, cmd);
-            return;
-        }
-        NativeMethods.ShowWindow(hwnd, cmd);
+        _ = NativeMethods.ShowWindowAsync(hwnd, cmd);
     }
 
     /// <summary>
-    /// "Show it, and only raise it once it is actually on screen."
-    ///
-    /// The two halves cannot be separated for a HUNG target. `ShowGuarded` degrades to
-    /// `ShowWindowAsync` there — the request is only queued, the window stays iconic for
-    /// hundreds of milliseconds — and any `SetWindowPos(HWND_TOP)` issued in between
-    /// re-orders the MINIMIZED SNAPSHOT rather than the restored band. When the queued
-    /// restore finally lands, the window takes its old band position back: restored,
-    /// animated, buried, and the user has to click a second time. Measured as
-    /// `reveal … still not visible after 6 restores` on an Electron window
-    /// (10 occurrences in one session) followed by a window that appeared seconds later
-    /// underneath everything opened since.
-    ///
-    /// So: raise immediately when the window is already up; otherwise poll (bounded) until
-    /// the restore has taken, then raise. Polling is `IsIconic`, a win32k read — no send
-    /// into the target, so a frozen app cannot turn this into a watcher stall.
+    /// Shows the target UNDER the cover without activating or raising it: activation is
+    /// the landing's job AFTER ClearFreeze + Unregister + flight.End (RevealFrontAfterCover).
+    /// Showing early with SW_SHOWNOACTIVATE restores the window's own surface under the
+    /// frozen cover/topmost layer without fighting it for z-order or focus.
     /// </summary>
-    private void ShowGuardedAndRaise(IntPtr hwnd, int cmd, long token)
+    private void ShowUnderCover(WindowRecord? rec, IntPtr hwnd, int cmd)
     {
         if (!NativeMethods.IsWindow(hwnd)) return;
         if (cmd is not (NativeMethods.SW_RESTORE or NativeMethods.SW_SHOW))
@@ -2287,65 +3658,122 @@ internal sealed class MotionOrchestrator : IDisposable
             ShowGuarded(hwnd, cmd);
             return;
         }
-        var rec = _records.TryGetValue(hwnd, out var r) ? r : null;
-        if (rec != null && token != 0 && rec.RaiseGen != token) return; // stale landing
-        // Evaluate the claim ONCE, with the reason logged when it is not already the
-        // foreground or when we are about to activate.
-        var claim = rec != null ? EvaluateClaim(rec) : Claim.Background;
-        var activate = ClaimEvaluator.MayActivate(claim);
-        if (rec != null && claim != Claim.Claimed) LogClaim(rec, claim, "show-guarded");
-        var iconic = NativeMethods.IsIconic(hwnd);
-        var visible = NativeMethods.IsWindowVisible(hwnd);
-        if (iconic)
+        if (NativeMethods.IsIconic(hwnd))
         {
             if (rec != null) rec.SelfRestoreReq = ++_selfReqSeq;
-            ShowGuarded(hwnd, activate ? NativeMethods.SW_RESTORE : NativeMethods.SW_SHOWNOACTIVATE);
+            ShowGuarded(hwnd, NativeMethods.SW_SHOWNOACTIVATE);
         }
-        else if (!visible)
+        else if (!NativeMethods.IsWindowVisible(hwnd))
         {
-            ShowGuarded(hwnd, activate ? NativeMethods.SW_SHOW : NativeMethods.SW_SHOWNOACTIVATE);
+            ShowGuarded(hwnd, NativeMethods.SW_SHOWNOACTIVATE);
         }
-        // Already visible: NEVER call ShowWindow(SW_RESTORE), which un-maximizes a
-        // visible maximized window.
-        if (NativeMethods.IsIconic(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
-            ArmRaiseWhenRestored(hwnd, token, 40);
-        else if (ClaimEvaluator.MayRaise(claim))
-            RaiseToFront(hwnd, token, "show-guarded");
-        else
-            QuietPlaceBelowForeground(hwnd, claim);
     }
 
-    /// <summary>
-    /// Wait for a queued restore to take, then raise.
-    ///
-    /// "Restored" has two observable stages — out of the iconic state, and WS_VISIBLE set —
-    /// and an Electron/WinUI app can sit between them for a second or more while its queue
-    /// drains. The first version polled 12×25ms = 300ms and then gave up silently, so the
-    /// window appeared afterwards with NOBODY left to raise it: it came up at its old band
-    /// position, under everything opened since. Budget is now ~3s (fast beat first, then
-    /// 100ms) and the give-up is logged, so a miss is visible in the log instead of looking
-    /// like success.
-    /// </summary>
-    private void ArmRaiseWhenRestored(IntPtr hwnd, long token, int attempts)
+    /// <summary>Freezes with one async retry and one synchronous fallback; reports how it
+    /// ended ("ok"/"retry-ok"/"sync-fallback"/"fail"). Never silently continues on failure:
+    /// callers keep the copy/cover and retry or hand over to the rescue.</summary>
+    private void FreezeWithFallback(OverlayHost host, IntPtr hwnd, DRect rect, int attempt, Action<bool, string> done)
     {
-        if (attempts <= 0 || _shuttingDown)
+        if (host.HasFreeze(hwnd))
         {
-            if (attempts <= 0) Log.Debug($"raise 0x{hwnd:X}: never became visible — raise abandoned");
+            // Already captured during the last 15% of the flight — no capture wait here.
+            done(true, "pre-frozen");
             return;
         }
-        var delay = attempts > 28 ? 25 : 100;
-        PostOnHost(delay, () =>
+        host.FreezeAtAsync(hwnd, rect, ok =>
         {
-            if (!NativeMethods.IsWindow(hwnd)) return;
-            if (token != 0 && _records.TryGetValue(hwnd, out var owner) && owner.RaiseGen != token)
-                return; // a newer landing owns the raise chain
-            if (NativeMethods.IsIconic(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
+            if (ok) { done(true, attempt == 0 ? "ok" : "retry-ok"); return; }
+            if (attempt < 1)
             {
-                ArmRaiseWhenRestored(hwnd, token, attempts - 1);
+                PostOnHost(16, () => FreezeWithFallback(host, hwnd, rect, attempt + 1, done));
                 return;
             }
-            RaiseToFront(hwnd, token, "raise-when-restored");
+            var sync = false;
+            try { sync = host.FreezeAt(hwnd, rect); } catch { /* fall back to fail */ }
+            if (!sync) Interlocked.Increment(ref _freezeFailures);
+            done(sync, sync ? "sync-fallback" : "fail");
         });
+    }
+
+    private static string BandOf(WindowRecord rec) => rec.FlightHost?.IsHotLayer == true ? "hot" : "quiet";
+
+    /// <summary>Reverses the running growing flight into a minimize IN PLACE (same
+    /// thumbnail, same host) via AnimationEngine.Retarget. Returns false without touching
+    /// the animation when the flight cannot be retargeted; the caller then honours the
+    /// click itself.</summary>
+    private bool RetargetMinimizeFlight(WindowRecord rec, string source)
+    {
+        var hwnd = rec.Hwnd;
+        if (_shuttingDown || !_settings.Enabled) return false;
+        if (rec.OpenSpec is not { } growing || !growing.PushedRect.IsValid) return false;
+        var icon = rec.LastTaskbarIconRect;
+        if (!icon.IsValid && !TaskbarLocator.TryGetIconForWindow(hwnd, out icon)) return false;
+        rec.LastTaskbarIconRect = icon;
+        var from = growing.PushedRect;
+        var carry = growing.LastVelocity;
+        var fromOpacity = growing.FramesPushed == 0 && growing.LastOpacityBytes == 0
+            ? 1.0
+            : growing.LastOpacityBytes / 255.0;
+        var host = rec.FlightHost;
+        var s = _settings;
+        var spec = new AnimSpec
+        {
+            SourceHwnd = hwnd,
+            From = from,
+            To = FitInside(icon, from.W / Math.Max(1.0, from.H)),
+            DurationMs = DurationOf(s.MinimizeDurationMs),
+            Curve = s.OpenCurveKind,
+            Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
+            StartOpacity = Math.Clamp(fromOpacity, 0.0, 1.0),
+            EndOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0),
+            FadeInFraction = 0,
+            FadeOutFraction = 0.06,
+            FadeOutStartFraction = 1.0,
+            Mirror = true,
+            Spring = true,
+            Velocity0 = carry.Clamped(40.0, 25.0),
+        };
+        WindowDimmer.SuppressTransitionsNow(hwnd);
+        rec.TransitionsSuppressed = true;
+        var ok = RetargetFlight(rec, spec, dwellRemoval: false, onOwned: () =>
+        {
+            rec.Animating = false;
+            rec.FlightKind = FlightNone;
+            rec.OpenSpec = null;
+            WindowDimmer.LiftTransitionsAsync(hwnd);
+            rec.TransitionsSuppressed = false;
+            rec.TransitionLiftDueMs = 0;
+            rec.LiftDeferredByFlight = false;
+            ClearFreezeAllHosts(hwnd);
+            if (ReferenceEquals(rec.FlightHost, host)) rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
+            Log.Info($"flight min(interrupt) 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host!.Handle.ToInt64():X}");
+        });
+        if (!ok)
+        {
+            Log.Info($"interrupt 0x{hwnd:X}: retarget-minimize failed source={source}");
+            return false;
+        }
+        rec.Animating = true;
+        rec.FlightKind = FlightMinimize;
+        rec.FlightSeq = GestureSeq;
+        rec.AnimStartedMs = Environment.TickCount64;
+        rec.Desired = DesiredState.Minimized;
+        rec.Minimized = true;
+        rec.FlightHostDemoted = false;
+        rec.TransitionLiftDueMs = rec.AnimStartedMs + (long)spec.DurationMs + 400;
+        Log.Info($"interrupt 0x{hwnd:X}: lease=retarget source={source} "
+                 + $"from=({from.CenterX:F0},{from.CenterY:F0} {from.W:F0}x{from.H:F0}) "
+                 + $"v=({carry.VX:F2},{carry.VY:F2})px/ms f={(fromOpacity):F2}");
+        if (!NativeMethods.IsIconic(hwnd))
+        {
+            // Interrupted an OPEN flight: the real window is still visible under the
+            // copy. Hide it ourselves under the copy (owned click = no shell).
+            rec.SelfMinimizeReq = ++_selfReqSeq;
+            ShowGuarded(hwnd, NativeMethods.SW_MINIMIZE);
+            ConfirmMinimizeAsync(rec, hwnd, rec.SelfMinimizeReq, "retarget-minimize");
+        }
+        return true;
     }
 
     private void BeginMinimizeInterrupt(IntPtr hwnd, WindowRecord rec)
@@ -2361,65 +3789,93 @@ internal sealed class MotionOrchestrator : IDisposable
             HonourSwallowedMinimize(hwnd, "no landing frame to reverse from");
             return;
         }
-
-        var from = growing.PushedRect;
-        var carry = growing.LastVelocity;
-        // Read the opacity BEFORE the spec is dropped: 0 with nothing ever pushed means
-        // "invisible, use the default"; anything else is the value on screen right now.
-        var fromOpacity = growing.FramesPushed == 0 && growing.LastOpacityBytes == 0
-            ? 1.0
-            : growing.LastOpacityBytes / 255.0;
-        var adopted = _engine.Detach(rec.AnimId);
-        rec.FlightRelease?.Invoke();
-        rec.FlightRelease = null;
+        rec.RaiseGen++;
+        if (RetargetMinimizeFlight(rec, "minimize-interrupt")) return;
+        // Could not retarget (icon/rect missing or the animation just finished): drop the
+        // old copy through its own cancel path, then honour the click natively.
+        rec.FlightState = null;
+        _engine.Cancel(rec.AnimId);
         rec.Animating = false;
+        rec.FlightKind = FlightNone;
         rec.OpenSpec = null;
-        Log.Debug($"minimize interrupt 0x{hwnd:X} {rec.Tag}: reversing from "
-                  + $"({from.CenterX:F0},{from.CenterY:F0} {from.W:F0}x{from.H:F0}) "
-                  + $"v=({carry.VX:F2},{carry.VY:F2})px/ms"
-                  + (adopted != IntPtr.Zero ? " (copy adopted)" : ""));
+        Log.Info($"interrupt 0x{hwnd:X}: lease=released");
+        WindowDimmer.LiftTransitionsAsync(hwnd);
+        rec.TransitionsSuppressed = false;
+        HonourSwallowedMinimize(hwnd, "no icon to fly to");
+    }
 
-        var icon = rec.LastTaskbarIconRect;
-        if (!icon.IsValid)
+    /// <summary>Reverses the running collapse into a restore IN PLACE (same thumbnail,
+    /// same host) via AnimationEngine.Retarget.</summary>
+    private bool RetargetRestoreFlight(WindowRecord rec, DRect to, string source)
+    {
+        var hwnd = rec.Hwnd;
+        if (_shuttingDown || !_settings.Enabled) return false;
+        // Do NOT require IsIconic here: the minimize request is issued asynchronously
+        // and may still be queued when the user clicks again — refusing the retarget at
+        // that moment cancelled the thumbnail and the copy vanished mid-flight.
+        if (_settings.MinimizeRestoreMode != AppSettings.ModeWinmotion)
+            return false;
+        if (rec.OpenSpec is not { } collapsing || !collapsing.PushedRect.IsValid) return false;
+        if (!to.IsValid) to = rec.LastVisibleRect;
+        if (!to.IsValid) to = WindowHelpers.GetRestoreRect(hwnd);
+        if (!to.IsValid) return false;
+        var from = collapsing.PushedRect;
+        var carry = collapsing.LastVelocity;
+        var fromOpacity = collapsing.FramesPushed == 0 && collapsing.LastOpacityBytes == 0
+            ? 1.0
+            : collapsing.LastOpacityBytes / 255.0;
+        var host = rec.FlightHost;
+        var s = _settings;
+        var spec = new AnimSpec
         {
-            if (adopted != IntPtr.Zero) _engine.Unregister(adopted);
-            HonourSwallowedMinimize(hwnd, "no icon to fly to");
-            return;
-        }
-        // dwellRemoval:false — the flight ends on the icon and the window STAYS iconic,
-        // which is exactly the state the user just asked for. The suppression the restore
-        // flight installed must be handed back, or the window keeps DWMWA_TRANSITIONS_
-        // FORCEDISABLED until the watchdog sweep (measured: "leaked suppression lifted").
-        rec.Minimized = true;
-        rec.Desired = DesiredState.Minimized;
-        // Suppress FIRST, hide the real window only while a copy already covers it, and
-        // lift the suppression only when the collapse flight completes (its onOwned does).
+            SourceHwnd = hwnd,
+            From = from,
+            To = to,
+            DurationMs = DurationOf(s.MinimizeDurationMs),
+            Curve = s.OpenCurveKind,
+            Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
+            StartOpacity = Math.Clamp(fromOpacity, 0.0, 1.0),
+            EndOpacity = 1.0,
+            FadeInFraction = 0,
+            FadeOutStartFraction = 1.0,
+            // reversal: continue from the copy's position AND speed
+            Spring = true,
+            Velocity0 = carry.Clamped(40.0, 25.0),
+        };
         WindowDimmer.SuppressTransitionsNow(hwnd);
         rec.TransitionsSuppressed = true;
-        if (!NativeMethods.IsIconic(hwnd) && adopted != IntPtr.Zero)
+        var ok = RetargetFlight(rec, spec, dwellRemoval: true, onOwned: () =>
         {
-            rec.SelfMinimizeReq = ++_selfReqSeq;
-            ShowGuarded(hwnd, NativeMethods.SW_MINIMIZE);
+            rec.Animating = false;
+            rec.FlightKind = FlightNone;
+            rec.OpenSpec = null;
+            Log.Info($"flight restore 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host!.Handle.ToInt64():X}"
+                     + $" iconic={NativeMethods.IsIconic(hwnd)} vis={NativeMethods.IsWindowVisible(hwnd)}"
+                     + $" dim={WindowDimmer.IsDimmed(hwnd)}"
+                     + (spec.Stalls > 0 ? $" ({spec.Stalls} stalls absorbed)" : ""));
+        });
+        if (!ok)
+        {
+            Log.Info($"interrupt 0x{hwnd:X}: retarget-restore failed source={source}");
+            return false;
         }
+        rec.Animating = true;
+        rec.FlightKind = FlightRestore;
+        rec.FlightSeq = GestureSeq;
+        rec.AnimStartedMs = Environment.TickCount64;
         rec.RaiseGen++;
-        if (!StartMinimizeFrom(rec, from, icon, adopted, carry, fromOpacity))
-        {
-            if (!NativeMethods.IsIconic(hwnd))
-            {
-                rec.SelfMinimizeReq = ++_selfReqSeq;
-                ShowGuarded(hwnd, NativeMethods.SW_MINIMIZE);
-            }
-            WindowDimmer.LiftTransitionsAsync(hwnd);
-            rec.TransitionsSuppressed = false;
-            return;
-        }
-        if (!NativeMethods.IsIconic(hwnd))
-        {
-            // Interrupted an OPEN flight: the real window is still visible under the
-            // adopted copy. Hide it ourselves under the copy (owned click = no shell).
-            rec.SelfMinimizeReq = ++_selfReqSeq;
-            ShowGuarded(hwnd, NativeMethods.SW_MINIMIZE);
-        }
+        rec.ClaimFgAtStart = NativeMethods.GetForegroundWindow();
+        rec.ClaimGestureAtStart = GestureSeq;
+        rec.ClaimStartedByUser = true;
+        rec.ClaimStartMs = Environment.TickCount64;
+        rec.Desired = DesiredState.Visible;
+        rec.FlightHostDemoted = false;
+        rec.Minimized = false;
+        rec.LastVisibleRect = to;
+        Log.Info($"interrupt 0x{hwnd:X}: lease=retarget source={source} "
+                 + $"from=({from.CenterX:F0},{from.CenterY:F0} {from.W:F0}x{from.H:F0}) "
+                 + $"v=({carry.VX:F2},{carry.VY:F2})px/ms f={(fromOpacity):F2}");
+        return true;
     }
 
     /// <summary>
@@ -2446,32 +3902,19 @@ internal sealed class MotionOrchestrator : IDisposable
             HonourSwallowedRestore(hwnd, "no departure frame to reverse from");
             return;
         }
-
-        var from = collapsing.PushedRect;
-        var carry = collapsing.LastVelocity;
-        var adopted = _engine.Detach(rec.AnimId);
-        rec.FlightRelease?.Invoke();
-        rec.FlightRelease = null;
-        rec.Animating = false;
-        rec.OpenSpec = null;
-        Log.Debug($"restore interrupt 0x{hwnd:X} {rec.Tag}: reversing from "
-                  + $"({from.CenterX:F0},{from.CenterY:F0} {from.W:F0}x{from.H:F0}) "
-                  + $"v=({carry.VX:F2},{carry.VY:F2})px/ms"
-                  + (adopted != IntPtr.Zero ? " (copy adopted)" : ""));
-
         var to = rec.LastVisibleRect;
         if (!to.IsValid) to = WindowHelpers.GetRestoreRect(hwnd);
-        if (!to.IsValid)
-        {
-            if (adopted != IntPtr.Zero) _engine.Unregister(adopted);
-            HonourSwallowedRestore(hwnd, "no rectangle to fly back to");
-            return;
-        }
-        var fromOpacity = collapsing.FramesPushed == 0 && collapsing.LastOpacityBytes == 0
-            ? 1.0
-            : collapsing.LastOpacityBytes / 255.0;
         rec.RaiseGen++;
-        StartRestoreAnimation(rec, to, from, adopted, carry, fromOpacity, owned: true);
+        if (RetargetRestoreFlight(rec, to, "restore-interrupt")) return;
+        rec.FlightState = null;
+        _engine.Cancel(rec.AnimId);
+        rec.Animating = false;
+        rec.FlightKind = FlightNone;
+        rec.OpenSpec = null;
+        Log.Info($"interrupt 0x{hwnd:X}: lease=released");
+        WindowDimmer.LiftTransitionsAsync(hwnd);
+        rec.TransitionsSuppressed = false;
+        HonourSwallowedRestore(hwnd, "no rectangle to fly back to");
     }
 
     /// <summary>
@@ -2527,6 +3970,11 @@ internal sealed class MotionOrchestrator : IDisposable
         if (_shuttingDown) return;
         var s = _settings;
         if (!s.Enabled || s.MinimizeRestoreMode != AppSettings.ModeWinmotion) return;
+        // Approaching a known taskbar button on a cooled-down snapshot asks for a fresh
+        // pass BEFORE the click: the table is otherwise refreshed only by layout events
+        // and the idle tick, which leaves a window of avoidable age-stale clicks.
+        if (TaskbarLocator.TryGetButtonAt(pt, out _) && TaskbarLocator.SnapshotAgeMs > 1500)
+            KickTaskbarSnapshot();
 
         var fg = NativeMethods.GetForegroundWindow();
         var want = IntPtr.Zero;
@@ -2587,29 +4035,16 @@ internal sealed class MotionOrchestrator : IDisposable
             return;
         }
 
-        // THE OVERLAY BELONGS TO THE FLIGHT, NOT TO THE FOREGROUND WINDOW.
-        //
-        // This is the "豆包最小化时突然跑到 Qoder 后面" defect, exactly:
-        //   1. 豆包 starts minimizing; its copy is on the shared overlay, which
-        //      BeginFlight() has just raised to topmost;
-        //   2. the shell makes Qoder foreground, because 豆包 is now iconic;
-        //   3. OnForeground(Qoder) calls ApplyPark(Qoder);
-        //   4. ApplyPark only checked whether QODER was animating — it never asked
-        //      whether ANY window was — and called ParkBelow(Qoder);
-        //   5. that moves the whole host, with 豆包's copy still on it, underneath
-        //      Qoder. The copy keeps flying, perfectly, where nobody can see it.
-        // The window's own z-order never changed; what changed was the surface the
-        // animation was drawn on. So: while any flight owns the host, parking is not
-        // allowed to touch it. A foreground change may still refresh rectangles and
-        // taskbar caches — it may not move the stage.
-        if (Volatile.Read(ref _flights) > 0) return;
-
+        // The park layer is SEPARATE from every flight layer (hot pool / quiet layer),
+        // so moving it for a new foreground can never carry a flying copy away. No
+        // flight gate is needed here.
         if (hwnd == _parkedHwnd && hwnd != IntPtr.Zero) return;
         UnparkCopy();
         if (hwnd == IntPtr.Zero) return;
         if (!NativeMethods.IsWindow(hwnd) || NativeMethods.IsIconic(hwnd)) return;
         if (!NativeMethods.IsWindowVisible(hwnd)) return;
         if (WindowFilter.IsIgnoredClass(hwnd)) return;   // desktop / taskbar / alt-tab
+        if (WindowFilter.IsExplorerHelper(hwnd) || !WindowFilter.LooksLikeAppWindow(hwnd)) return;
         if (WindowFilter.IsFullscreen(hwnd)) return;     // games / fullscreen: no pre-park
         if (IsCloaked(hwnd)) return;
         if (WindowDimmer.IsDimmed(hwnd)) return;
@@ -2656,6 +4091,8 @@ internal sealed class MotionOrchestrator : IDisposable
             var hwnd = b.Hwnd;
             var own = false;
             var group = false;
+            var hidden = false;
+            IntPtr[]? rowMembers = null;
             if (hwnd != IntPtr.Zero && b.WindowCount <= 1)
             {
                 _records.TryGetValue(hwnd, out var rec);
@@ -2665,13 +4102,22 @@ internal sealed class MotionOrchestrator : IDisposable
                 // Own is computed from the LIVE iconic state, never from Desired (which
                 // can lag after a lost MINIMIZEEND or an app hide/show).
                 var iconic = NativeMethods.IsIconic(hwnd);
-                own = ToggleModel.ShouldOwn(true, inFlight, iconic, hwnd == fg, false, false);
+                var visible = NativeMethods.IsWindowVisible(hwnd);
+                var visibleBackground = !iconic && hwnd != fg && visible;
+                own = ToggleModel.ShouldOwn(true, inFlight, iconic, hwnd == fg, false, false, visibleBackground);
+                hidden = !own && !iconic && !visible;
             }
             else if (b.WindowCount > 1 && b.Members is { Length: > 0 } members)
             {
                 group = true;
+                rowMembers = members;
+                // Pick the MOST RECENTLY USED member as the restore/activation target.
+                // Visible members no longer disqualify the group (Windows groups every
+                // window of one app, so "Edge - 2 个运行窗口" is almost always mixed);
+                // a member that was never foregrounded falls back to a visible one, then
+                // the first live member so the click still animates instead of going native.
                 IntPtr cand = IntPtr.Zero;
-                long bestMs = 0;
+                long best = -1;
                 var allIconic = true;
                 foreach (var m in members)
                 {
@@ -2680,14 +4126,18 @@ internal sealed class MotionOrchestrator : IDisposable
                         allIconic = false;
                         break;
                     }
-                    // Only a member we have actually seen foreground is a determinate
-                    // restore candidate; otherwise the click stays with the shell.
-                    if (_records.TryGetValue(m, out var mr) && mr.LastForegroundMs > bestMs)
-                    {
-                        bestMs = mr.LastForegroundMs;
-                        cand = m;
-                    }
+                    long score = 0;
+                    if (_records.TryGetValue(m, out var mr) && mr.LastForegroundMs > 0)
+                        score = mr.LastForegroundMs;
+                    else
+                        score = 1;
+                    if (score <= best) continue;
+                    best = score;
+                    cand = m;
                 }
+                // Only an ALL-minimized group that names a determinate member is taken
+                // over; a mixed group stays with the shell so its thumbnail picker is not
+                // swallowed.
                 if (allIconic && cand != IntPtr.Zero)
                 {
                     own = ToggleModel.ShouldOwn(false, false, false, false, true, true);
@@ -2695,12 +4145,12 @@ internal sealed class MotionOrchestrator : IDisposable
                 }
                 else hwnd = IntPtr.Zero;
             }
-            rows[i] = new RouteRow(b.Rect, b.Name, own ? hwnd : IntPtr.Zero, own, group, GestureSeq, now, snapAt);
+            rows[i] = new RouteRow(b.Rect, b.Name, own ? hwnd : IntPtr.Zero, own, group, GestureSeq, now, snapAt, hidden, b.WindowCount, rowMembers);
         }
         _routes = rows;
     }
 
-    private void OnMinimizeStart(IntPtr hwnd)
+    private void OnMinimizeStart(IntPtr hwnd, int eventTime)
     {
         var s = _settings;
         var enteredMs = Environment.TickCount64;
@@ -2711,11 +4161,14 @@ internal sealed class MotionOrchestrator : IDisposable
         // shell surfaces too. Never create bookkeeping for something we would refuse to
         // animate — that is how _records grew on windows this app does not own.
         if (!WindowFilter.IsTopLevel(hwnd) || WindowFilter.IsIgnoredClass(hwnd)) return;
+        if (WindowFilter.IsExplorerHelper(hwnd) || !WindowFilter.LooksLikeAppWindow(hwnd)) return;
+        // Created iconic and never shown: its MINIMIZESTART is plumbing, not a gesture.
+        if (_records.TryGetValue(hwnd, out var createdIconicRec) && createdIconicRec.CreatedIconic) return;
 
         // The user put the window away while its picture was still covering it: the
         // picture must go with it, or a still of the window floats over the desktop for
         // the rest of the hold while the copy is already flying to the icon.
-        _watcher.Host?.ClearFreeze(hwnd);
+        ClearFreezeAllHosts(hwnd);
 
         if (!_records.TryGetValue(hwnd, out var rec))
         {
@@ -2737,6 +4190,23 @@ internal sealed class MotionOrchestrator : IDisposable
             PublishRoutes();
             return;
         }
+        // The taskbar click that caused this MINIMIZESTART was deliberately left native
+        // (stale routing / own=false / covered taskbar). Do NOT start a second WinMotion
+        // flight on top of the native minimize that is already playing.
+        if (hwnd == Volatile.Read(ref _nativePressHwnd)
+            && Environment.TickCount64 <= Volatile.Read(ref _nativePressUntil))
+        {
+            rec.Minimized = true;
+            if (rec.Desired != DesiredState.Minimized)
+            {
+                rec.Desired = DesiredState.Minimized;
+                rec.Epoch++;
+            }
+            Log.Info($"minimize-start 0x{hwnd:X}: native taskbar press left to shell — no second animation");
+            PublishRoutes();
+            return;
+        }
+
         rec.Minimized = true;
         if (rec.Desired == DesiredState.Unknown || rec.Desired == DesiredState.Visible)
         {
@@ -2828,41 +4298,16 @@ internal sealed class MotionOrchestrator : IDisposable
                 return;
             }
             // BOTH directions reverse the same way: a growing copy (open or restore) that
-            // is asked to collapse must collapse from where it IS, at the speed it has.
-            // Handling only FlightOpen left the restore→minimize half of a double dock
-            // click doing cancel-then-restart, which snapped the copy back to full size
-            // for one frame exactly when the user was watching the reversal.
-            if (rec.FlightKind is FlightOpen or FlightRestore
-                && rec.OpenSpec is { } open && open.PushedRect.IsValid)
+            // is asked to collapse must collapse from where it IS, at the speed it has —
+            // on the SAME thumbnail and SAME layer (no adopt/re-register gap).
+            if (rec.FlightKind is FlightOpen or FlightRestore)
             {
-                var current = open.PushedRect;
-                // the speed the copy already carries — the reversal must not restart
-                // from rest, or the user sees it stop dead before turning around
-                var carry = open.LastVelocity;
-                var fromOpacity = open.FramesPushed == 0 && open.LastOpacityBytes == 0
-                    ? double.NaN
-                    : open.LastOpacityBytes / 255.0;
-                // HAND-OUT, not cancel-then-register. Cancel unregisters the copy and
-                // StartMinimizeFrom registers a fresh one; for the 10-40ms in between
-                // nothing covered a window that was already dimmed to alpha 0 — the
-                // window blinked out and back on every rapid dock click ("连点会一闪
-                // 一闪，动画差点消失"). Detach keeps the running copy alive and hands us
-                // its handle, so the shrink continues from the very pixels on screen.
-                var adopted = _engine.Detach(rec.AnimId);
-                rec.FlightRelease?.Invoke(); // the flight we take over must release the overlay
-                rec.FlightRelease = null;
-                rec.Animating = false;
-                rec.OpenSpec = null;
-                Log.Debug($"minimize interrupt 0x{hwnd:X} {rec.Tag}: reversing from "
-                          + $"({current.CenterX:F0},{current.CenterY:F0} {current.W:F0}x{current.H:F0}) "
-                          + $"v=({carry.VX:F2},{carry.VY:F2})px/ms"
-                          + (adopted != IntPtr.Zero ? " (copy adopted)" : ""));
-                StartMinimizeFrom(rec, current, iconRect, adopted, carry, fromOpacity);
-                return;
+                if (RetargetMinimizeFlight(rec, "minimize-start")) return;
             }
             _engine.Cancel(rec.AnimId);
             rec.Animating = false;
             rec.OpenSpec = null;
+            rec.FlightKind = FlightNone;
         }
 
         if (!iconKnown)
@@ -2877,8 +4322,16 @@ internal sealed class MotionOrchestrator : IDisposable
             // WinMotion started has never been foregrounded, so its button was never
             // resolved; without this, its first minimize is native and its second is
             // animated, which reads as "有的窗口没动画".
-            _uiaWarmedMs[hwnd] = 0;      // the throttle must not swallow this one
-            WarmTaskbarAnchorNow(hwnd);
+            // At most one UIA anchor walk per window per 10s from this path: a window
+            // whose button the snapshot cannot pair used to enqueue a LOW job on the
+            // shared UIA thread for every single external minimize.
+            var warmNow = Environment.TickCount64;
+            if (!_minimizeWarmMs.TryGetValue(hwnd, out var lastWarm) || warmNow - lastWarm > 10_000)
+            {
+                _minimizeWarmMs[hwnd] = warmNow;
+                _uiaWarmedMs[hwnd] = 0;      // the throttle must not swallow this one
+                WarmTaskbarAnchorNow(hwnd);
+            }
             return;
         }
         rec.LastTaskbarIconRect = iconRect;
@@ -2932,18 +4385,14 @@ internal sealed class MotionOrchestrator : IDisposable
         //    the window's disappearance.
         // A copy already parked behind this window IS the flight's copy: it is on screen,
         // at the right rectangle, fully opaque. Adopting it is what makes take-off free.
-        var parked = _parkedHwnd == hwnd && _parkedThumb != IntPtr.Zero;
-        var parkedRect = _parkedRect;
-        IntPtr thumb;
-        if (parked)
+        // Fresh copy on a HOT topmost layer (never adopt the park layer's thumbnail:
+        // thumbnails are bound to the host that registered them). The park copy is
+        // removed in BeginFlight; the hot frame zero stands on the same rectangle before
+        // the window is hidden, so no frame lacks a copy.
+        var host = AcquireFlightHost(true);
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
         {
-            thumb = _parkedThumb;
-            _parkedThumb = IntPtr.Zero;
-            _parkedHwnd = IntPtr.Zero;
-            _parkedRect = default;
-        }
-        else if (!TryRegisterThumbnail(hwnd, out thumb))
-        {
+            ReleaseFlightHost(host);
             Log.Info($"minimize skip 0x{hwnd:X} {rec.Tag}: thumbnail register failed — native minimize");
             return;
         }
@@ -2960,11 +4409,13 @@ internal sealed class MotionOrchestrator : IDisposable
             To = FitInside(iconRect, from.W / Math.Max(1.0, from.H)),
             DurationMs = DurationOf(s.MinimizeDurationMs),
             Curve = s.OpenCurveKind,
-            Overshoot = 0.0,               // never bounce outward past the icon
+            Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
             StartOpacity = 1.0,
-            EndOpacity = 0.0,
+            EndOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0),
             FadeInFraction = 0,
-            FadeOutStartFraction = 1.0,    // opacity rides the same curve as geometry
+            FadeOutFraction = 0.06,
+            FadeOutStartFraction = 1.0,
+            Mirror = true,
         };
 
         // 6. Stop the native genie RIGHT HERE, on this thread, with a direct DWM write.
@@ -2984,9 +4435,8 @@ internal sealed class MotionOrchestrator : IDisposable
         //    frame with neither the window nor its copy.
         // the parked copy sits at the window's own rectangle; only re-prime when the
         // window moved since it was parked (a resize under the cursor)
-        var alreadyPrimed = parked && RectDelta(parkedRect, from) <= 24;
         Flight flight;
-        try { flight = PrimeFlight(thumb, spec, alreadyPrimed); }
+        try { flight = PrimeFlight(host, thumb, spec); }
         catch (Exception ex)
         {
             Log.Debug($"minimize skip 0x{hwnd:X} {rec.Tag}: prime failed ({ex.Message}) — native minimize");
@@ -3007,6 +4457,8 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.OpenSpec = spec;
         rec.FlightKind = FlightMinimize;
         rec.FlightRelease = flight.End;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
         rec.DimOk = false;
         rec.Animating = true;
         rec.AnimStartedMs = Environment.TickCount64;
@@ -3027,17 +4479,14 @@ internal sealed class MotionOrchestrator : IDisposable
             // deadline instead, and THIS is the hand-over that redeems it. Clearing both
             // keeps one truth: either the landing lifted the flag, or this does.
             rec.TransitionLiftDueMs = 0;
+            if (rec.FlightHost == host) rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
             Log.Debug($"flight min 0x{hwnd:X}: transitions handed back after the collapse");
-            Log.Info($"flight min 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms"
+            Log.Info($"flight min 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X}"
                      + (spec.Stalls > 0 ? $" ({spec.Stalls} stalls absorbed)" : ""));
         });
         rec.Primed = false;
         rec.PrimeThumb = IntPtr.Zero;
-
-        // the overlay was slot below the window while the copy was parked; raising it is
-        // a z-order change (~1 frame) that must NOT delay the first animated frame, so it
-        // happens after the animator is already running
-        if (alreadyPrimed) _watcher.Host?.ShowForFlight(hwnd, true);
 
         // 8. NO CURTAIN — and this is a hard rule now, not a preference.
         //
@@ -3132,9 +4581,14 @@ internal sealed class MotionOrchestrator : IDisposable
             return false;
         }
 
-        var thumb = adoptThumb;
-        if (thumb == IntPtr.Zero && !TryRegisterThumbnail(hwnd, out thumb))
+        // Register the new copy on a HOT topmost layer BEFORE unregistering the
+        // adopted copy (which lives on the old flight's layer): for one instant both
+        // show the same pixels, then the old handle is dropped — no blank frame.
+        var host = AcquireFlightHost(true);
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
         {
+            ReleaseFlightHost(host);
+            if (adoptThumb != IntPtr.Zero) _engine.Unregister(adoptThumb);
             WindowDimmer.RestoreAsync(hwnd); // cannot animate — hand the window back
             return false;
         }
@@ -3157,7 +4611,7 @@ internal sealed class MotionOrchestrator : IDisposable
             To = FitInside(iconRect, from.W / Math.Max(1.0, from.H)),
             DurationMs = DurationOf(_settings.MinimizeDurationMs),
             Curve = _settings.OpenCurveKind,
-            Overshoot = 0.0,
+            Overshoot = Math.Clamp(_settings.Overshoot, 0, 0.35),
             // Mirror of the restore path: an adopted copy continues from the opacity it is
             // actually AT. Hardcoding 1.0 pushed a copy that was 25% visible (a restore
             // interrupted 2% into its 8% fade-in) back to full in one frame — the same
@@ -3170,9 +4624,11 @@ internal sealed class MotionOrchestrator : IDisposable
                 // step right next to the taskbar icon, read as "闪一下". Continuing from
                 // the opacity the copy actually has is the only continuous choice.
                 : Math.Clamp(adoptedOpacity, 0.0, 1.0),
-            EndOpacity = 0.0,
+            EndOpacity = Math.Clamp(_settings.StartOpacity, 0.3, 1.0),
             FadeInFraction = 0,
+            FadeOutFraction = 0.06,
             FadeOutStartFraction = 1.0,
+            Mirror = true,
             // reversal: continue from the copy's position AND speed (see AnimSpec.Spring)
             Spring = true,
             Velocity0 = carry.Clamped(40.0, 25.0),
@@ -3184,8 +4640,10 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.AnimStartedMs = Environment.TickCount64;
         rec.Desired = DesiredState.Minimized;
         rec.Minimized = true;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
         rec.TransitionLiftDueMs = Environment.TickCount64 + (long)spec.DurationMs + 400;
-        TakeOff(rec, thumb, spec, dwellRemoval: false, onOwned: () =>
+        TakeOff(rec, host, thumb, spec, dwellRemoval: false, onOwned: () =>
         {
             rec.Animating = false;
             rec.FlightKind = FlightNone;
@@ -3196,13 +4654,15 @@ internal sealed class MotionOrchestrator : IDisposable
             rec.TransitionsSuppressed = false;
             rec.TransitionLiftDueMs = 0;
             rec.LiftDeferredByFlight = false;
-            try { _watcher.Host?.ClearFreeze(hwnd); } catch (ObjectDisposedException) { }
-            Log.Info($"flight min(interrupt) 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms");
-        });
+            ClearFreezeAllHosts(hwnd);
+            if (rec.FlightHost == host) rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
+            Log.Info($"flight min(interrupt) 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X}");
+        }, claimed: true, releaseAdopted: adoptThumb);
         return true;
     }
 
-    private void OnMinimizeEnd(IntPtr hwnd)
+    private void OnMinimizeEnd(IntPtr hwnd, int eventTime)
     {
         var s = _settings;
         // The user just asked for THIS window back. If it is carrying a stranded
@@ -3237,16 +4697,32 @@ internal sealed class MotionOrchestrator : IDisposable
         // static picture of a window that is coming back, so it has to go before
         // anything else decides what to fly.
         AbortPrimedCopy(rec);
+        // Only a pre-cover installed before the window became visible may turn an
+        // external restore into a ghost; same strict intent/name/recent-presented rules
+        // as every other ghost entry (never a cover installed after the fact).
+        if (_preCoverIntent != null
+            && TryStartLaunchGhost(rec, "minimize-end", existingActivation: true, eventTickMs: EventTick(eventTime)))
+        {
+            Log.Info($"minimize-end 0x{hwnd:X}: external restore taken over by LaunchGhost");
+            PublishRoutes();
+            return;
+        }
+        // An open/LaunchGhost flight in progress (the foreground event that delivered the
+        // desktop-shortcut activation may already have started it) is not a minimize to
+        // cancel. The old generic cancel path unregistered its copy and left a full-screen
+        // ghost cover behind. Ignore MINIMIZEEND while an open flight owns the window.
+        if (rec.Animating && rec.FlightKind == FlightOpen)
+        {
+            Log.Debug($"minimize-end 0x{hwnd:X}: open/ghost flight in progress — ignored");
+            PublishRoutes();
+            return;
+        }
 
         // a fast minimize→restore lands inside the minimize animation's flight:
         // cancel it or the restore-rect change gets swallowed by the !Animating
         // guard, leaving the window dimmed (invisible) until the watchdog fires.
         // A RESTORE flight already growing IS this same gesture's duplicate
         // MINIMIZEEND — restarting it mid-grow is a visible stutter; ignore it.
-        DRect? reverseFrom = null;
-        var adopted = IntPtr.Zero;
-        var carry = DVec.Zero;
-        var adoptedOpacity = double.NaN;
         if (rec.Animating)
         {
             // DEFENSIVE, not load-bearing: a real MINIMIZEEND arrives after the shell has
@@ -3256,36 +4732,27 @@ internal sealed class MotionOrchestrator : IDisposable
             // owns the window before the shell can. Kept because the alternative (deleting
             // it) would leak an adopted copy if a path ever reaches here.
             if (rec.FlightKind == FlightRestore) return;
-            // INTERRUPTION: the collapse is still in the air. Grow back from where the
-            // copy actually is — starting over from the icon would teleport the copy
-            // to the dock for one frame. The copy itself is ADOPTED where possible:
-            // cancelling and re-registering leaves 10-40ms with no copy over an
-            // already-dimmed window, which is the blink on rapid dock clicks.
-            if (rec.FlightKind == FlightMinimize && rec.OpenSpec is { } collapsing
-                && collapsing.PushedRect.IsValid)
+            // INTERRUPTION: the collapse is still in the air. Reverse IN PLACE on the
+            // same thumbnail/host when the window is still iconic (no re-register gap).
+            var to = rec.LastVisibleRect.IsValid ? rec.LastVisibleRect : rec.LastRect;
+            if (rec.FlightKind == FlightMinimize && RetargetRestoreFlight(rec, to, "minimize-end"))
             {
-                reverseFrom = collapsing.PushedRect;
-                carry = collapsing.LastVelocity; // do not stop dead before turning around
-                // …and continue from the opacity it is actually showing, not the settings
-                // value: see AnimSpec.LastOpacityBytes (one-frame jump = the flash)
-                adoptedOpacity = collapsing.LastOpacityBytes / 255.0;
-                adopted = _engine.Detach(rec.AnimId);
-                rec.FlightRelease?.Invoke();
-                rec.FlightRelease = null;
-                Log.Debug($"restore interrupt 0x{hwnd:X} {rec.Tag}: reversing from "
-                          + $"({reverseFrom.Value.CenterX:F0},{reverseFrom.Value.CenterY:F0}) "
-                          + $"v=({carry.VX:F2},{carry.VY:F2})px/ms"
-                          + (adopted != IntPtr.Zero ? " (copy adopted)" : ""));
+                PublishRoutes();
+                return;
             }
-            else
-            {
-                _engine.Cancel(rec.AnimId);
-            }
+            _engine.Cancel(rec.AnimId);
             rec.Animating = false;
+            rec.FlightKind = FlightNone;
             rec.OpenSpec = null; // every other cancel site clears it — keep RectCache honest
+            if (rec.TransitionsSuppressed)
+            {
+                WindowDimmer.LiftTransitionsAsync(hwnd);
+                rec.TransitionsSuppressed = false;
+                rec.TransitionLiftDueMs = 0;
+            }
         }
 
-        ContinueRestore(rec, reverseFrom, adopted, carry, 0, adoptedOpacity);
+        ContinueRestore(rec, null, IntPtr.Zero, DVec.Zero, 0, double.NaN);
         PublishRoutes();
     }
 
@@ -3356,13 +4823,19 @@ internal sealed class MotionOrchestrator : IDisposable
     private bool StartRestoreFromIcon(IntPtr hwnd, WindowRecord rec, DRect iconRect, DRect to)
     {
         if (_shuttingDown || !_settings.Enabled) return false;
+        rec.GhostPassive = false;
         if (_settings.MinimizeRestoreMode != AppSettings.ModeWinmotion) return false;
         if (!NativeMethods.IsWindow(hwnd) || !NativeMethods.IsIconic(hwnd)) return false;
         if (rec.Animating || rec.Landing) return false;
         if (!iconRect.IsValid || !to.IsValid) return false;
 
         UnparkCopy(); // a parked copy would otherwise be revealed mid-flight
-        if (!TryRegisterThumbnail(hwnd, out var thumb)) return false;
+        var host = AcquireFlightHost(true);
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
+        {
+            ReleaseFlightHost(host);
+            return false;
+        }
 
         // no DWM restore transition underneath the growing copy
         WindowDimmer.SuppressTransitionsNow(hwnd);
@@ -3381,7 +4854,9 @@ internal sealed class MotionOrchestrator : IDisposable
             Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
             StartOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0),
             EndOpacity = 1.0,
-            FadeInFraction = 0.08,
+            // 6% on the icon while fading in: the exact reverse of the minimize tail
+            // which holds the copy on the icon while fading it to zero.
+            FadeInFraction = 0.06,
             FadeOutStartFraction = 1.0,
         };
         rec.LastVisibleRect = to;
@@ -3395,6 +4870,8 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.ClaimStartedByUser = true;
         rec.ClaimStartMs = Environment.TickCount64;
         rec.Desired = DesiredState.Visible;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
         // The window is COMING BACK: "minimized" stops being the truth the moment this
         // flight takes off, not when the window is finally shown.
         //
@@ -3405,26 +4882,113 @@ internal sealed class MotionOrchestrator : IDisposable
         // window grow to full size and then vanish. Measured: 46f/371ms flight, window
         // still iconic afterwards, no reveal line at all.
         rec.Minimized = false;
-        TakeOff(rec, thumb, spec, dwellRemoval: true, onOwned: () =>
+        TakeOff(rec, host, thumb, spec, dwellRemoval: true, onOwned: () =>
         {
             rec.Animating = false;
             rec.FlightKind = FlightNone;
             rec.OpenSpec = null;
-            Log.Info($"flight restore 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms"
+            Log.Info($"flight restore 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X}"
                      + $" iconic={NativeMethods.IsIconic(hwnd)} vis={NativeMethods.IsWindowVisible(hwnd)}"
                      + $" dim={WindowDimmer.IsDimmed(hwnd)}"
                      + (spec.Stalls > 0 ? $" ({spec.Stalls} stalls absorbed)" : ""));
-        });
-        Log.Info($"restore anim 0x{hwnd:X} {rec.Tag} from icon "
-                  + $"({iconRect.CenterX:F0},{iconRect.CenterY:F0}) -> ({to.X:F0},{to.Y:F0} {to.W:F0}x{to.H:F0})");
+        }, claimed: true);
+        Log.Info($"restore anim 0x{hwnd:X} {rec.Tag} host=0x{host.Handle.ToInt64():X} from icon "
+                  + $"({iconRect.CenterX:F0},{iconRect.CenterY:F0}) -> ({to.X:F0},{to.Y:F0} {to.W:F0}x{to.H:F0}) "
+                  + $"hostAboveFg={HostAboveForeground(host, NativeMethods.GetForegroundWindow())}");
         return true;
     }
 
     /// <summary>Runs on the watcher thread (marshalled from RectCache).</summary>
+    /// <summary>
+    /// Dock click on a window that is VISIBLE but in the background ("受控激活飞行").
+    ///
+    /// The press was swallowed, so Explorer never activates the window: it stays exactly
+    /// where it is for the whole flight, which is why NO full-screen cover is needed and
+    /// nothing can flash. A DWM copy of the window grows out of the clicked icon, lands
+    /// on the window's own rectangle, and only AFTER the copy is gone does
+    /// RevealFrontAfterCover raise and activate the window. If the user clicks elsewhere
+    /// mid-flight, ReflowFlightLayers demotes the hot layer and the landing's claim
+    /// check drops it below the new foreground without stealing focus.
+    ///
+    /// FlightKind is FlightRestore so every interrupt / reversal / demotion path applies
+    /// unchanged (a second click during this flight reverses it into a minimize).
+    /// </summary>
+    private bool StartActivateFromIcon(WindowRecord rec, DRect iconRect, DRect to)
+    {
+        if (_shuttingDown || !_settings.Enabled) return false;
+        rec.GhostPassive = false;
+        if (_settings.MinimizeRestoreMode != AppSettings.ModeWinmotion) return false;
+        var hwnd = rec.Hwnd;
+        if (!NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindowVisible(hwnd)
+            || NativeMethods.IsIconic(hwnd)) return false;
+        if (rec.Animating || rec.Landing || rec.Primed) return false;
+        if (!iconRect.IsValid || !to.IsValid) return false;
+        // No fullscreen veto here: activating an EXISTING fullscreen window has no
+        // "transient borderless fullscreen during creation" hazard (that veto exists
+        // for open flights); refusing it only meant the dock click had no animation.
+        if (WindowFilter.IsIgnoredClass(hwnd) || !WindowFilter.LooksLikeAppWindow(hwnd)) return false;
+
+        UnparkCopy(); // a parked copy would be revealed under the flying copy
+        var host = AcquireFlightHost(true);
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
+        {
+            ReleaseFlightHost(host);
+            return false;
+        }
+        WindowDimmer.SuppressTransitionsNow(hwnd);
+        rec.TransitionsSuppressed = true;
+
+        var s = _settings;
+        var spec = new AnimSpec
+        {
+            SourceHwnd = hwnd,
+            From = FitInside(iconRect, to.W / Math.Max(1.0, to.H)),
+            To = to,
+            DurationMs = DurationOf(s.MinimizeDurationMs),
+            Curve = s.OpenCurveKind,
+            Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
+            StartOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0),
+            EndOpacity = 1.0,
+            FadeInFraction = 0.06,       // 6% fade-in on the icon, mirror of minimize tail
+            FadeOutStartFraction = 1.0,
+        };
+        rec.LastVisibleRect = to;
+        rec.OpenSpec = spec;
+        rec.Animating = true;
+        rec.FlightKind = FlightRestore;
+        rec.FlightSeq = GestureSeq;
+        rec.AnimStartedMs = Environment.TickCount64;
+        rec.RaiseGen++;
+        rec.ClaimFgAtStart = NativeMethods.GetForegroundWindow();
+        rec.ClaimGestureAtStart = GestureSeq;
+        rec.ClaimStartedByUser = true;
+        rec.ClaimStartMs = Environment.TickCount64;
+        rec.Desired = DesiredState.Visible;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
+        rec.Minimized = false;
+        TakeOff(rec, host, thumb, spec, dwellRemoval: true, onOwned: () =>
+        {
+            rec.Animating = false;
+            rec.FlightKind = FlightNone;
+            rec.OpenSpec = null;
+            Log.Info($"flight activate 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X} "
+                     + $"({spec.DurationMs:F0}ms planned)"
+                     + (spec.Stalls > 0 ? $" ({spec.Stalls} stalls absorbed)" : ""));
+        }, claimed: true);
+        Interlocked.Increment(ref _activateAnimated);
+        Log.Info($"activate anim 0x{hwnd:X} {rec.Tag} host=0x{host.Handle.ToInt64():X} from icon "
+                 + $"({iconRect.CenterX:F0},{iconRect.CenterY:F0}) -> ({to.X:F0},{to.Y:F0} {to.W:F0}x{to.H:F0}) "
+                 + $"dur={spec.DurationMs:F0}ms curve={spec.Curve} "
+                 + $"hostAboveFg={HostAboveForeground(host, NativeMethods.GetForegroundWindow())}");
+        return true;
+    }
+
     private void StartRestoreAnimation(WindowRecord rec, DRect to, DRect? reverseFrom = null,
         IntPtr adoptThumb = default, DVec carry = default, double adoptedOpacity = double.NaN,
         bool owned = false)
     {
+        rec.GhostPassive = false;
         var s = _settings;
         var hwnd = rec.Hwnd;
         // "Hidden" has two legitimate shapes now: an interrupted collapse leaves the
@@ -3468,9 +5032,13 @@ internal sealed class MotionOrchestrator : IDisposable
             : FitInside(iconRect, to.W / Math.Max(1.0, to.H));
         if (reverseFrom.HasValue) anchor = startRect.Center;
 
-        var thumb = adoptThumb;
-        if (thumb == IntPtr.Zero && !TryRegisterThumbnail(hwnd, out thumb))
+        // A reversal's adopted copy lives on the old flight's layer; register the new
+        // copy on a fresh HOT layer and drop the old handle only after frame zero is up.
+        var host = AcquireFlightHost(true);
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
         {
+            ReleaseFlightHost(host);
+            if (adoptThumb != IntPtr.Zero) _engine.Unregister(adoptThumb);
             return;
         }
 
@@ -3499,8 +5067,8 @@ internal sealed class MotionOrchestrator : IDisposable
             // An ADOPTED copy is already visible on screen. Fading it in re-primes the
             // thumbnail at opacity 0, so the copy vanishes for the first 8% of the flight
             // and fades back — a 2-4 frame blink at exactly the moment the user is
-            // watching the reversal. A fresh copy gets the normal ramp.
-            FadeInFraction = adoptThumb == IntPtr.Zero ? 0.08 : 0,
+            // watching the reversal. A fresh copy gets the normal 6% icon fade-in.
+            FadeInFraction = reverseFrom is { IsValid: true } ? 0 : 0.06,
             FadeOutStartFraction = 1.0,
             // reversal of a collapse: keep the speed it already had
             Spring = reverseFrom is { IsValid: true },
@@ -3517,63 +5085,1001 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.ClaimStartedByUser = owned;
         rec.ClaimStartMs = Environment.TickCount64;
         rec.Desired = DesiredState.Visible;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
         // same rule as StartRestoreFromIcon: this flight exists to bring the window back,
         // so "the user left it minimized" must not survive it — a stale flag makes the
         // landing throw its copy away and the rescue blind (see LandRestoreVisual)
         rec.Minimized = false;
-        TakeOff(rec, thumb, spec, dwellRemoval: true, onOwned: () =>
+        TakeOff(rec, host, thumb, spec, dwellRemoval: true, onOwned: () =>
         {
             rec.Animating = false;
             rec.FlightKind = FlightNone;
             rec.OpenSpec = null;
-            Log.Info($"flight restore 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms"
+            Log.Info($"flight restore 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X}"
                      + $" iconic={NativeMethods.IsIconic(hwnd)} vis={NativeMethods.IsWindowVisible(hwnd)}"
                      + $" dim={WindowDimmer.IsDimmed(hwnd)}"
                      + (spec.Stalls > 0 ? $" ({spec.Stalls} stalls absorbed)" : ""));
             // two-phase hand-over lives in BeginLanding (opacity → style → alignment →
             // reveal). A cancel by a fresh minimize never reaches it, which is exactly
             // what keeps that gesture's dim intact.
-        });
-        Log.Info($"restore anim 0x{hwnd:X} {rec.Tag} from ({anchor.X:F0},{anchor.Y:F0})");
+        }, claimed: true, releaseAdopted: adoptThumb);
+        Log.Info($"restore anim 0x{hwnd:X} {rec.Tag} host=0x{host.Handle.ToInt64():X} from ({anchor.X:F0},{anchor.Y:F0}) "
+                 + $"hostAboveFg={HostAboveForeground(host, NativeMethods.GetForegroundWindow())}");
     }
 
-    private void BindLaunch(WindowRecord rec, long createdMs)
+    private void BindLaunch(WindowRecord rec, long createdTick)
+    {
+        ResetLaunchBinding(rec);
+
+        var latestSeq = Volatile.Read(ref _pressSeq);
+        if (latestSeq <= 0)
+        {
+            Log.Info($"open intent 0x{rec.Hwnd:X}: reject reason=no-press");
+            return;
+        }
+        var ring = Volatile.Read(ref _launchRing);
+        LaunchIntent? pick = null;
+        var pickWhy = "no-launch-intent";
+        var pickTitleHit = false;
+        var bestRank = 99;
+        // Oldest-first. A rapid double launch (click icon A, then icon B before A's
+        // window exists) binds by the icon/button NAME; a confirmed desktop item that is
+        // still the newest press may bind provisionally (rank 3) so a slow-starting app
+        // is not lost to the old 1.5s anonymous cutoff. Shell surfaces and unconfirmed
+        // desktop presses are never candidates.
+        for (var i = 0; i < ring.Length; i++)
+        {
+            var it = ring[i];
+            if (it == null) continue;
+            if (it.IsConsumed) { pickWhy = "consumed"; continue; }
+            var assigned = it.AssignedHwnd;
+            if (assigned != IntPtr.Zero && assigned != rec.Hwnd)
+            {
+                // An intent owned by a window that never became visible (a helper or an
+                // Electron startup window bound by process name) may be taken over by a
+                // better candidate instead of being lost to "assigned-other".
+                if (!OwnerYields(it, rec.Hwnd))
+                {
+                    pickWhy = "assigned-other";
+                    continue;
+                }
+            }
+            var pressTick = it.PressTick;
+            // createdTick is the watcher's handler tick (rec.CreatedMs), so the press may
+            // sit up to one handler-lag window in the "future" relative to the event time.
+            if (pressTick > createdTick + 500) { pickWhy = "press-after-create"; continue; }
+            var age = Math.Max(0, createdTick - pressTick);
+            if (age > LaunchBindMaxMs) { pickWhy = "expired"; continue; }
+            var name = it.OnTaskbar ? it.RouteName : it.Source.Name;
+            var matches = LaunchNameMatches(it, rec.Hwnd, out var titleHit);
+            var routeMatch = it.OnTaskbar && it.RouteHwnd != IntPtr.Zero && it.RouteHwnd == rec.Hwnd;
+            if (it.OnTaskbar && it.RouteHwnd != IntPtr.Zero && it.RouteHwnd != rec.Hwnd && !matches) continue;
+            int rank;
+            string why;
+            if (matches || routeMatch) { rank = 0; why = "name"; titleHit |= routeMatch; }
+            else if (it.OnTaskbar && name.Length == 0 && age <= 1500) { rank = 1; why = "fifo-taskbar"; }
+            else if (it.OnTaskbar && age <= 900) { rank = 2; why = "recent-taskbar"; }
+            else if (it.PressKind == "desktop" && it.LastPressSeq == latestSeq && age <= LaunchBindMaxMs)
+            {
+                // Provisional ticket: still the newest press, no other window has
+                // claimed it. An UNCONFIRMED desktop press still binds as a non-owner
+                // anchor so the dim path keeps its press-point origin and flies; only a
+                // confirmed item with a matched name may ever authorise a ghost.
+                rank = 3;
+                why = !it.OnDesktop
+                    ? "provisional-unconfirmed"
+                    : name.Length == 0 ? "provisional-noname" : "provisional";
+            }
+            else
+            {
+                pickWhy = "name-mismatch";
+                continue;
+            }
+            if (rank < bestRank)
+            {
+                pick = it;
+                bestRank = rank;
+                pickWhy = why;
+                pickTitleHit = titleHit;
+                if (rank == 0) break; // oldest name match is the earliest matching launch
+            }
+        }
+
+        if (pick == null)
+        {
+            // No usable launch-surface press: a click inside the SAME APP within the
+            // last ~1.5s that is still the newest press is the actual opening action
+            // (app-internal click/link). Requiring the same process is the guard against
+            // the old failure where any click at all was bound to a later popup/dialog.
+            var lastTick = Volatile.Read(ref _lastPressMs);
+            var age = createdTick - lastTick;
+            var pressTarget = Volatile.Read(ref _pressTarget);
+            if (latestSeq == Volatile.Read(ref _pressSeq)
+                && lastTick > 0 && age >= -500 && age <= RecentClickMaxMs
+                && pressTarget != IntPtr.Zero && !IsShellPressTarget(pressTarget)
+                && SameProcess(pressTarget, rec.Hwnd))
+            {
+                pick = new LaunchIntent
+                {
+                    Point = new DPoint(Volatile.Read(ref _lastPressX), Volatile.Read(ref _lastPressY)),
+                    Tick64 = lastTick,
+                    LastPressTick64 = lastTick,
+                    OnTaskbar = false,
+                    Seq = latestSeq,
+                    LastPressSeq = latestSeq,
+                    PressKind = "recent-click",
+                    ForegroundAtPress = Volatile.Read(ref _lastPressFg),
+                    SnapshotAtMs = 0,
+                };
+                pickWhy = "recent-click";
+            }
+        }
+
+        if (pick == null)
+        {
+            Log.Info($"open intent 0x{rec.Hwnd:X}: reject reason={pickWhy} latestSeq={latestSeq} "
+                      + $"createdTick={createdTick} lastPressAge={createdTick - Volatile.Read(ref _lastPressMs)}ms");
+            return;
+        }
+        // Ownership only for a name match that came from the window's own TITLE (or a
+        // window that already looks like a main window), a taskbar intent, or a recent
+        // click. A process-name-only match (a splash/helper of the same executable) is
+        // only a provisional anchor so the real window can still take the launch over.
+        var owns = pickWhy == "name"
+            ? (pickTitleHit || LooksLikeMainWindow(rec))
+            : pickWhy.EndsWith("-taskbar", StringComparison.Ordinal) || pickWhy == "recent-click";
+        BindLaunchTo(rec, pick, pickWhy, createdTick, assignOwner: owns);
+    }
+
+    /// <summary>May <paramref name="hwnd"/> take an intent currently held by another
+    /// window? Only when the holder NEVER became visible (a helper/startup window) and
+    /// the candidate is meaningfully better: visible, titled, or a prime app window.</summary>
+    private bool OwnerYields(LaunchIntent it, IntPtr hwnd)
+    {
+        var cur = it.AssignedHwnd;
+        if (cur == IntPtr.Zero || cur == hwnd) return true;
+        if (!_records.TryGetValue(cur, out var holder)) return false;
+        _records.TryGetValue(hwnd, out var candidate);
+        var holderMain = LooksLikeMainWindow(holder);
+        var candidateMain = candidate != null && LooksLikeMainWindow(candidate);
+        if (holder.EverShown || holder.Animating || holder.Landing || holder.FirstVisibleAtMs != 0)
+        {
+            // A helper/splash of the same executable that already showed must still
+            // yield to the real main window of the same launch; two main windows never swap.
+            return candidateMain && !holderMain;
+        }
+        if (NativeMethods.IsWindow(cur) && NativeMethods.IsWindowVisible(cur) && !NativeMethods.IsIconic(cur))
+            return false;
+        return candidateMain
+               || (NativeMethods.IsWindowVisible(hwnd) && !NativeMethods.IsIconic(hwnd))
+               || WindowHelpers.GetTitle(hwnd).Length > 0
+               || WindowFilter.IsPrimeCreate(hwnd);
+    }
+
+    private static void ResetLaunchBinding(WindowRecord rec)
     {
         rec.BoundLaunch = null;
+        rec.LaunchProvisional = false;
         rec.LaunchPressSeq = 0;
         rec.LaunchLinked = false;
+        rec.LaunchKind = "";
         rec.LaunchFgAtPress = IntPtr.Zero;
         rec.ClaimAnchorRect = default;
         rec.ClaimAnchorPoint = default;
         rec.ClaimAnchorTick = 0;
         rec.Origin = null;
-        var ring = Volatile.Read(ref _launchRing);
-        LaunchIntent? pick = null;
-        for (var i = ring.Length - 1; i >= 0; i--)
+        rec.ClaimGestureAtStart = 0;
+        rec.ClaimFgAtStart = IntPtr.Zero;
+        rec.ClaimStartedByUser = false;
+    }
+
+    /// <summary>Attaches a chosen intent to one window. Ownership is atomic: TryAssign
+    /// makes sure a second window can never steal the same press, and a window that
+    /// already owns the intent may be re-selected (late probe backfill).</summary>
+    private bool BindLaunchTo(WindowRecord rec, LaunchIntent pick, string why, long createdTick,
+        bool assignOwner = true)
+    {
+        if (pick.IsConsumed)
         {
-            var it = ring[i];
-            if (it == null) continue;
-            if (it.Tick64 > createdMs + 2) continue;      // a press AFTER this create cannot launch it
-            if (createdMs - it.Tick64 > LaunchIntentMaxMs) continue;
-            pick = it;
-            break;
+            Log.Info($"open intent 0x{rec.Hwnd:X}: reject reason=consumed-at-bind");
+            return false;
         }
-        if (pick == null) return;
+        // Ownership is claimed only by a rank-0 (name-matched) binding. Provisional and
+        // probe-late bindings just copy the anchor facts: claiming the intent for the
+        // FIRST window created after the press (a launcher, a WebView host, a dialog)
+        // locked the real window out of its own launch.
+        if (assignOwner && !pick.TryAssign(rec.Hwnd))
+        {
+            var heldBy = pick.AssignedHwnd;
+            if (!(OwnerYields(pick, rec.Hwnd) && pick.TryReassign(heldBy, rec.Hwnd)))
+            {
+                Log.Info($"open intent 0x{rec.Hwnd:X}: reject reason=assigned-other assigned=0x{heldBy:X}");
+                return false;
+            }
+            Log.Info($"open intent 0x{rec.Hwnd:X}: intent={pick.Seq} reassigned from never-visible 0x{heldBy:X}");
+        }
         rec.BoundLaunch = pick;
+        rec.LaunchProvisional = !assignOwner;
+        rec.LaunchKind = pick.PressKind;
         rec.LaunchPressSeq = pick.LastPressSeq > 0 ? pick.LastPressSeq : pick.Seq;
         rec.LaunchFgAtPress = pick.ForegroundAtPress;
         rec.LaunchLinked = true;
         rec.Origin = pick.Point;
         rec.ClaimAnchorPoint = pick.Point;
-        rec.ClaimAnchorTick = pick.Tick64;
+        rec.ClaimAnchorTick = pick.PressTick;
+        rec.ClaimGestureAtStart = rec.LaunchPressSeq;
+        rec.ClaimFgAtStart = pick.ForegroundAtPress;
+        rec.ClaimStartedByUser = true;
         if (pick.OnTaskbar && pick.RouteRect.IsValid) rec.ClaimAnchorRect = pick.RouteRect;
         else
         {
             var (srcRect, _, _) = pick.Source;
             if (srcRect.IsValid) rec.ClaimAnchorRect = srcRect;
         }
-        Log.Debug($"open intent 0x{rec.Hwnd:X}: accept source={pick.PressKind} pressAge={createdMs - pick.Tick64}ms "
-                  + $"seq={pick.Seq} onTaskbar={pick.OnTaskbar} route={pick.RouteRect.IsValid}");
+        var anchorName = pick.OnTaskbar ? pick.RouteName : pick.Source.Name;
+        Log.Info($"open intent 0x{rec.Hwnd:X} {rec.Tag}: bind={why} owner={(assignOwner ? 1 : 0)} source={pick.PressKind} "
+                 + $"surface={pick.SurfaceKind} age={Math.Max(0, createdTick - pick.PressTick)}ms "
+                 + $"seq={pick.Seq}/{pick.LastPressSeq} taskbar={pick.OnTaskbar} "
+                 + $"route={pick.RouteRect.IsValid} name='{anchorName}' "
+                 + $"snapshot={pick.Snapshot != null} pending={pick.SnapshotPending} precover={pick.PreCoverState}");
+        return true;
+    }
+
+    /// <summary>Normalises an icon/button/window name for loose matching: case-folded
+    /// letters/digits only (CJK included), so "Microsoft Edge" matches
+    /// "页面 - Microsoft Edge" while punctuation/labels do not matter.</summary>
+    private static string NormName(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var c in s)
+            if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+        return sb.ToString();
+    }
+
+    /// <summary>Does the click's desktop item / taskbar button name describe this window?
+    /// Uses title, process and app display name. <paramref name="titleHit"/> is true only
+    /// when the match came from the window's own TITLE (or the exact routed window), not
+    /// merely from the shared process/app display name — a splash screen of the same
+    /// executable matches by process name and must not take ownership.</summary>
+    private static bool LaunchNameMatches(LaunchIntent it, IntPtr hwnd)
+        => LaunchNameMatches(it, hwnd, out _);
+
+    private static bool LaunchNameMatches(LaunchIntent it, IntPtr hwnd, out bool titleHit)
+    {
+        titleHit = false;
+        if (it.OnTaskbar && it.RouteHwnd != IntPtr.Zero && it.RouteHwnd == hwnd)
+        {
+            titleHit = true;
+            return true;
+        }
+        var raw = it.OnTaskbar ? it.RouteName : it.Source.Name;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var stem = raw;
+        var cut = stem.IndexOf(" - ", StringComparison.Ordinal);
+        if (cut > 0) stem = stem[..cut];
+        stem = stem.Replace(" 已固定", "").Trim();
+        static string NoExt(string? s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var name = Path.GetFileName(s.Trim());
+            var dot = name.LastIndexOf('.');
+            // Only strip a plausible extension ("字幕.docx", "app.exe"), never a
+            // sentence-ending period or a dotted product name like "Visual Studio 2022".
+            if (dot > 0 && name.Length - dot is >= 2 and <= 6
+                && name.AsSpan(dot + 1).IndexOfAny(' ', '\\', '/') < 0)
+                return name[..dot];
+            return name;
+        }
+
+        static bool Hit(string a, string b)
+            => a.Length >= 2 && b.Length >= 2
+               && (b.Contains(a, StringComparison.Ordinal) || a.Contains(b, StringComparison.Ordinal));
+
+        var n = NormName(stem);
+        var nNoExt = NormName(NoExt(stem));
+        if (n.Length < 2 && nNoExt.Length < 2) return false;
+        try
+        {
+            var candidates = new[]
+            {
+                WindowHelpers.GetTitle(hwnd),
+                NoExt(WindowHelpers.GetTitle(hwnd)),
+                WindowHelpers.GetProcessName(hwnd),
+                WindowHelpers.GetAppDisplayName(hwnd),
+                Path.GetFileNameWithoutExtension(WindowHelpers.GetExePath(hwnd)),
+            };
+            for (var ci = 0; ci < candidates.Length; ci++)
+            {
+                var t = NormName(candidates[ci]);
+                if (Hit(n, t) || (nNoExt.Length >= 2 && Hit(nNoExt, t)))
+                {
+                    titleHit = ci < 2;
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool SameProcess(IntPtr a, IntPtr b)
+    {
+        if (a == IntPtr.Zero || b == IntPtr.Zero) return false;
+        NativeMethods.GetWindowThreadProcessId(a, out var pa);
+        NativeMethods.GetWindowThreadProcessId(b, out var pb);
+        return pa != 0 && pa == pb;
+    }
+
+    private static bool IsShellPressTarget(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return true;
+        var cls = WindowHelpers.GetClassName(hwnd);
+        if (cls is "Progman" or "WorkerW" or "SHELLDLL_DefView" or "SysListView32"
+                 or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return true;
+        return WindowFilter.IsIgnoredClass(hwnd) || WindowFilter.IsExplorerHelper(hwnd);
+    }
+
+    /// <summary>The launch intent, if any, that could have activated an ALREADY-RUNNING
+    /// window: the press is still the newest one (no later click / Alt-Tab target), it is
+    /// recent, and the window's identity matches the icon/button that was clicked. This is
+    /// what turns "double-click the WeChat desktop shortcut while WeChat is minimized"
+    /// from a native pop into the same icon-grows-to-window animation as a fresh launch.</summary>
+    private LaunchIntent? FindActivationIntent(IntPtr hwnd)
+    {
+        var ring = Volatile.Read(ref _launchRing);
+        var latest = Volatile.Read(ref _pressSeq);
+        var now = Environment.TickCount64;
+        for (var i = ring.Length - 1; i >= 0; i--)
+        {
+            var it = ring[i];
+            if (it == null) continue;
+            // The activation press is the second press when the cover was requested;
+            // its tick is the age anchor, never the first press's.
+            var tick = it.PreCoverTick64 > 0 ? it.PreCoverTick64 : it.PressTick;
+            var name = it.Source.Name;
+            var anyName = LaunchNameMatches(it, hwnd, out var titleHit);
+            var target = IsLaunchTarget(it, hwnd);
+            // A process-name-only match is not identity evidence on its own: it only
+            // counts when the window is also a causal launch target. Title (or exact
+            // routed window) match stands alone.
+            var nameMatches = titleHit || (anyName && target);
+            // Causal fallback: a window created by THIS press (same process as the assigned
+            // owner, Explorer folder, or a process that started after the press) is the
+            // launch target even before its title arrives / when its title differs.
+            var causal = !nameMatches && target;
+            // The anonymous fallback is GONE: a desktop item confirmed by the native
+            // ListView hit-test, a non-empty name that actually matches (or a causal
+            // launch target for this press), the newest press, no other owner, and
+            // within the activation window — all of it.
+            if (!LaunchRules.ActivationIntentAllowed(it.SurfaceKind, it.IsConsumed, it.LastPressSeq, latest,
+                    tick, now, LaunchExistingMaxMs, name, nameMatches, it.AssignedHwnd, hwnd, causal))
+                continue;
+            return it;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// LaunchGhost: give a window captured by an ALREADY-INSTALLED pre-press cover the
+    /// icon→window flight. There are two shapes:
+    ///   · new window (create-visible / show-unknown / show-native): needs a confirmed
+    ///     desktop item bound to it, a matching non-empty name, and the cover installed
+    ///     on the second press BEFORE the window was visible;
+    ///   · existing window activated/restored by a desktop shortcut: same requirements,
+    ///     plus a recent-landing guard, and the flight is PASSIVE (visual only — the OS
+    ///     already owns focus and z-order).
+    /// This method NEVER captures or installs a cover. If no valid pre-cover exists it
+    /// refuses and leaves the window to the normal dim/native path — that is what keeps
+    /// coverAt &lt;= firstVisibleAt true for every ghost in the log.
+    /// </summary>
+    /// <summary>The only visible windows a cover reconciliation cares about: a real
+    /// top-level application window (not a tool window/helper/flyout) with a
+    /// main-window-sized rectangle.</summary>
+    private bool LooksLikeMainWindow(WindowRecord rec)
+    {
+        var hwnd = rec.Hwnd;
+        if (!NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindowVisible(hwnd)
+            || NativeMethods.IsIconic(hwnd)) return false;
+        if (!WindowFilter.IsTopLevel(hwnd) || WindowFilter.IsIgnoredClass(hwnd)
+            || WindowFilter.IsExplorerHelper(hwnd) || !WindowFilter.LooksLikeAppWindow(hwnd))
+            return false;
+        var r = WindowHelpers.GetVisibleRect(hwnd);
+        return r.IsValid && r.W >= 400 && r.H >= 300;
+    }
+
+    /// <summary>Does the installed cover belong to THIS window? Only the assigned owner,
+    /// or a causal launch target that looks like a main window, may release/animate it.
+    /// A provisional binding on a helper window must never touch the real window's cover.</summary>
+    private bool CoverBelongsTo(LaunchIntent? it, IntPtr hwnd)
+    {
+        if (it == null || !ReferenceEquals(_preCoverIntent, it)) return false;
+        var hasRec = _records.TryGetValue(hwnd, out var rec);
+        if (hasRec && rec!.LaunchProvisional) return false;
+        if (it.AssignedHwnd == hwnd) return true;
+        return IsLaunchTarget(it, hwnd) && hasRec && LooksLikeMainWindow(rec!);
+    }
+
+    /// <summary>An already-running Explorer folder window: activation of a desktop
+    /// shortcut to an existing folder brings THIS window forward without creating one,
+    /// so the created-after-press causal rule can never recognise it. Used only by the
+    /// same-launch guards that keep an installed cover alive; never by ghost gating.</summary>
+    private static bool IsShellFolderWindow(WindowRecord rec)
+    {
+        if (WindowHelpers.GetClassName(rec.Hwnd) is not ("CabinetWClass" or "ExploreWClass"))
+            return false;
+        return WindowHelpers.GetProcessName(rec.Hwnd).Equals("explorer", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>§4.1 causal target test: the window the user's press launched, not just
+    /// a window whose title happens to match the icon. A new window's title can arrive
+    /// 100-500ms after creation (Explorer sets it late); name matching alone rejected it
+    /// while the cover was up. Rules, all requiring the window to be created by this
+    /// press: name match; same process as the assigned owner; Explorer opening a folder
+    /// (CabinetWClass); a process that STARTED after the press (the shortcut/document
+    /// launched it); or a matching exe once one was resolved.</summary>
+    private bool IsLaunchTarget(LaunchIntent it, IntPtr hwnd)
+    {
+        if (LaunchNameMatches(it, hwnd)) return true;
+        if (!_records.TryGetValue(hwnd, out var r)) return false;
+        if (r.CreatedMs < it.PressTick - 50) return false;
+        var assigned = it.AssignedHwnd;
+        if (assigned != IntPtr.Zero && SameProcess(assigned, hwnd)) return true;
+        var cls = WindowHelpers.GetClassName(hwnd);
+        if (cls is "CabinetWClass" or "ExploreWClass")
+        {
+            var proc = WindowHelpers.GetProcessName(hwnd);
+            if (proc.Equals("explorer", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        var startedFt = WindowHelpers.GetProcessStartFileTime(hwnd);
+        if (startedFt > 0)
+        {
+            try
+            {
+                var startedUtc = DateTime.FromFileTimeUtc(startedFt);
+                var pressUtc = DateTime.UtcNow.AddMilliseconds(-(Environment.TickCount64 - it.PressTick));
+                if (startedUtc >= pressUtc.AddMilliseconds(-150)) return true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    /// <summary>How long a visible window created by the press may wait for its title
+    /// before the cover is dropped (Explorer/WPS set titles late). An unrelated window
+    /// that existed before the press keeps the old immediate drop.</summary>
+    private const long TargetTitleGraceMs = 600;
+
+    /// <summary>Watcher thread. The hard rule for a visible main window: a pre-cover
+    /// must NEVER sit over it for its TTL. Within 150ms of its first visible moment the
+    /// matching ghost must have taken off; otherwise the cover is dropped. A visible
+    /// main window that does not belong to the press drops the cover immediately.</summary>
+    private void ReconcileCover()
+    {
+        var pending = _preCoverIntent;
+        if (pending == null) return;
+        if (_shuttingDown || !_settings.Enabled)
+        {
+            AbandonPreCover(pending, "reconcile-disabled");
+            return;
+        }
+        var now = Environment.TickCount64;
+        foreach (var rec in _records.Values)
+        {
+            if (rec.CreatedMs < pending.PressTick || !LooksLikeMainWindow(rec)) continue;
+            if (rec.Animating || rec.Landing) return;   // a ghost already owns it
+            var bornAfterPress = rec.CreatedMs >= pending.PressTick;
+            var graceMs = bornAfterPress ? TargetTitleGraceMs : 150;
+            var visibleAge = rec.FirstVisibleAtMs > 0 ? now - rec.FirstVisibleAtMs : 0;
+            if (!IsLaunchTarget(pending, rec.Hwnd))
+            {
+                // A window born after the press may simply not have its title yet:
+                // hold the cover for the grace window instead of calling it unrelated.
+                if (bornAfterPress && visibleAge <= graceMs) continue;
+                AbandonPreCover(pending, "visible-unmatched");
+                return;
+            }
+            if (TryStartLaunchGhost(rec, "cover-reconcile")) return;
+            if (visibleAge > graceMs)
+            {
+                AbandonPreCover(pending, "visible-not-animated");
+                return;
+            }
+        }
+        if (_preCoverIntent != null) PostOnHost(50, ReconcileCover);
+    }
+
+    /// <summary>Watcher thread. A desktop shortcut to a folder can activate an Explorer
+    /// window that already existed before the press. That window fails the
+    /// created-after-press rule forever, so poll its title briefly (up to 300 ms) for
+    /// the clicked item name and then adopt the still-waiting desktop cover intent.</summary>
+    private bool TryAdoptReusedShellIntent(WindowRecord rec, IntPtr hwnd, string source,
+        long eventTickMs, long now, out bool waiting, out LaunchIntent? adopted)
+    {
+        waiting = false;
+        adopted = null;
+        var cover = _preCoverIntent;
+        if (cover == null || cover.OnTaskbar || cover.PressKind != "desktop") return false;
+        if (cover.IsConsumed) return false;
+        if (cover.PreCoverState != LaunchIntent.PreCoverInstalled
+            && cover.PreCoverState != LaunchIntent.PreCoverInstalling) return false;
+        if (WindowHelpers.GetClassName(hwnd) != "CabinetWClass") return false;
+        if (!IsShellFolderWindow(rec)) return false;
+        if (cover.LastPressSeq != Volatile.Read(ref _pressSeq)) return false;
+        var tick = cover.PreCoverTick64 > 0 ? cover.PreCoverTick64 : cover.PressTick;
+        if (now - tick > LaunchExistingMaxMs) return false;
+        var itemName = cover.Source.Name;
+        if (string.IsNullOrWhiteSpace(itemName)) return false;
+
+        var title = WindowHelpers.GetTitle(hwnd);
+        var titleHit = NormName(title).Contains(NormName(itemName), StringComparison.Ordinal)
+                       || LaunchNameMatches(cover, hwnd);
+        var started = eventTickMs > 0 ? eventTickMs : tick;
+        var age = now - started;
+        if (cover.PreCoverState == LaunchIntent.PreCoverInstalled && titleHit)
+        {
+            adopted = cover;
+            return true;
+        }
+        if (age <= 300)
+        {
+            waiting = true;
+            if (age < 30)
+                Log.Info($"ghost wait 0x{hwnd:X} source={source} reason=reused-shell-title "
+                         + $"item='{itemName}' title='{title}' age={age}ms");
+            var target = hwnd;
+            var evt = eventTickMs;
+            var src = source;
+            PostOnHost(20, () =>
+            {
+                if (_shuttingDown || !ReferenceEquals(_preCoverIntent, cover)) return;
+                if (!NativeMethods.IsWindow(target) || !NativeMethods.IsWindowVisible(target)) return;
+                if (rec.Animating || rec.Landing) return;
+                TryStartLaunchGhost(rec, src, existingActivation: true, eventTickMs: evt);
+            });
+            return false;
+        }
+        if (cover.PreCoverState == LaunchIntent.PreCoverInstalled)
+        {
+            Log.Info($"ghost adopt-timeout 0x{hwnd:X} source={source} reason=reused-shell-title "
+                     + $"item='{itemName}' title='{title}' age={age}ms");
+            adopted = cover;
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryStartLaunchGhost(WindowRecord rec, string source, bool existingActivation = false,
+        long eventTickMs = 0)
+    {
+        if (_shuttingDown || !_settings.Enabled)
+        {
+            Log.Info($"ghost skip 0x{rec.Hwnd:X} source={source} reason=disabled");
+            return false;
+        }
+        var hwnd = rec.Hwnd;
+        var now = Environment.TickCount64;
+
+        if (existingActivation && LaunchRules.RecentPresentedRejectsGhost(rec.LastPresentedAtMs, now))
+        {
+            if (_preCoverIntent != null
+                && (_preCoverIntent.AssignedHwnd == hwnd || LaunchNameMatches(_preCoverIntent, hwnd)))
+                AbandonPreCover(_preCoverIntent, "recently-presented");
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=recently-presented "
+                     + $"lastPresentedAge={now - rec.LastPresentedAtMs}ms");
+            return false;
+        }
+
+        LaunchIntent? it;
+        // activationShape = this appearance is an EXISTING window being activated,
+        // restored or shown again by the shell: the cover is compared against the EVENT
+        // time, and the ghost is passive (the OS owns focus and z-order).
+        var activationShape = existingActivation;
+        var reusedShellAdopted = false;
+        if (existingActivation)
+        {
+            it = FindActivationIntent(hwnd);
+            if (it == null)
+            {
+                // A reused Explorer window (already open before the press) can never
+                // satisfy the created-after-press rule. When a valid desktop pre-cover is
+                // still waiting, this window is the shell's answer to that launch: poll
+                // its title briefly for the item name, then adopt the cover intent so the
+                // passive icon→window flight still flies and the cover is handed over at
+                // take-off instead of sitting until its TTL.
+                if (TryAdoptReusedShellIntent(rec, hwnd, source, eventTickMs, now, out var waitReused, out var reusedIntent))
+                {
+                    it = reusedIntent;
+                    reusedShellAdopted = true;
+                }
+                else if (waitReused)
+                {
+                    return false;
+                }
+            }
+            if (it == null)
+            {
+                if (_preCoverIntent != null)
+                {
+                    var pendingCover = _preCoverIntent;
+                    var assigned = pendingCover.AssignedHwnd;
+                    var sameLaunch = (assigned != IntPtr.Zero && SameProcess(assigned, hwnd))
+                                     || LaunchNameMatches(pendingCover, hwnd)
+                                     || IsShellFolderWindow(rec)
+                                     || (rec.CreatedMs >= pendingCover.PressTick
+                                         && now - pendingCover.PressTick < 10_000);
+                    Interlocked.Increment(ref _ghostSkipped);
+                    if (sameLaunch)
+                    {
+                        Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=no-matching-intent "
+                                 + $"(same launch in progress, cover kept intent={pendingCover.Seq})");
+                    }
+                    else
+                    {
+                        // A genuine other app came to the foreground: the pending cover's
+                        // launch is no longer what the user is waiting for. Leaving it up
+                        // let the picture also be installed over an already-visible
+                        // window until its TTL.
+                        AbandonPreCover(pendingCover, "no-matching-intent");
+                        Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=no-matching-intent "
+                                 + $"(cover cleared intent={pendingCover.Seq})");
+                    }
+                }
+                return false;
+            }
+        }
+        else
+        {
+            it = rec.BoundLaunch;
+            if (it == null)
+            {
+                // A long-hidden window (the app hid itself; there was no CREATE-time
+                // binding) shown again by a dock click: only a confirmed intent that
+                // names this window and still holds the installed cover may fly it.
+                it = FindActivationIntent(hwnd);
+                if (it != null) activationShape = true;
+            }
+        }
+        if (it == null)
+        {
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=no-intent active={existingActivation}");
+            return false;
+        }
+
+        var (srcRect, srcKind, srcName) = it.Source;
+        if (!it.IsLaunchSurface)
+        {
+            // A desktop press whose probe has not settled yet: the cover may stay (it
+            // was installed at the press), but no ghost can fly until the item is
+            // confirmed. A settled non-surface is never a launch source.
+            if (it.IsPendingDesktop)
+            {
+                Interlocked.Increment(ref _ghostSkipped);
+                Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=probe-pending (cover kept)");
+                return false;
+            }
+            AbandonPreCover(it, "ghost-not-launch-surface");
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=surface-{it.SurfaceKind} launch={it.PressKind}");
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(srcName))
+        {
+            AbandonPreCover(it, "ghost-empty-name");
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=empty-name intent={it.Seq}");
+            return false;
+        }
+        if (!reusedShellAdopted && !LaunchNameMatches(it, hwnd) && !IsLaunchTarget(it, hwnd))
+        {
+            // A helper/splash window bound to the intent does NOT own this picture: only
+            // its binding is dropped and the cover stays for the real window. Killing
+            // the cover on the first unrelated window (update prompt, WebView host,
+            // #32770 dialog) was how cold starts lost their animation every time.
+            if (ReferenceEquals(rec.BoundLaunch, it))
+            {
+                ResetLaunchBinding(rec);
+                if (it.AssignedHwnd == hwnd) it.TryReleaseAssign(hwnd);
+            }
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=name-mismatch item='{srcName}' "
+                     + $"title='{WindowHelpers.GetTitle(hwnd)}' proc='{WindowHelpers.GetProcessName(hwnd)}' (binding released, cover kept)");
+            return false;
+        }
+
+        // Window / visibility state.
+        if (!NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindowVisible(hwnd)
+            || NativeMethods.IsIconic(hwnd))
+        {
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=window-not-ready "
+                     + $"window={NativeMethods.IsWindow(hwnd)} visible={NativeMethods.IsWindowVisible(hwnd)} "
+                     + $"iconic={NativeMethods.IsIconic(hwnd)}");
+            return false;
+        }
+        if (rec.Animating || rec.Landing || rec.Primed)
+        {
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=busy "
+                     + $"animating={rec.Animating} landing={rec.Landing} primed={rec.Primed}");
+            return false;
+        }
+        // A cover ALREADY installed before the window appeared does not have to wait
+        // for an in-flight pre-show dim: the ghost can take off immediately over its
+        // cover (waiting behind a 400-700ms dim write was itself a visible freeze).
+        var coverInstalled = it.PreCoverState == LaunchIntent.PreCoverInstalled
+                             && ReferenceEquals(_preCoverIntent, it);
+        if (!coverInstalled)
+        {
+            if (WindowDimmer.IsDimmed(hwnd) || WindowDimmer.IsReady(hwnd))
+            {
+                Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=dim-held");
+                return false;
+            }
+            if (rec.DimPending > 0 || rec.DimChain.IsActive
+                || WindowDimmer.IsWriting(hwnd) || WindowDimmer.IsHideInProgress(hwnd))
+            {
+                Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=dim-in-flight "
+                         + $"pending={rec.DimPending} chain={rec.DimChain.IsActive} "
+                         + $"writing={WindowDimmer.IsWriting(hwnd)} hiding={WindowDimmer.IsHideInProgress(hwnd)}");
+                return false;
+            }
+        }
+        if (!WindowFilter.IsTopLevel(hwnd) || WindowFilter.IsIgnoredClass(hwnd)
+            || WindowFilter.IsExplorerHelper(hwnd) || !WindowFilter.LooksLikeAppWindow(hwnd)
+            || WindowFilter.IsFullscreen(hwnd))
+        {
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=filtered cls='{WindowHelpers.GetClassName(hwnd)}' "
+                     + $"topLevel={WindowFilter.IsTopLevel(hwnd)} ignored={WindowFilter.IsIgnoredClass(hwnd)} "
+                     + $"helper={WindowFilter.IsExplorerHelper(hwnd)} appWindow={WindowFilter.LooksLikeAppWindow(hwnd)} "
+                     + $"fullscreen={WindowFilter.IsFullscreen(hwnd)}");
+            return false;
+        }
+        if (NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DWMWA_CLOAKED, out var cloaked, 4) == 0
+            && cloaked != 0)
+        {
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=cloaked cloaked={cloaked}");
+            return false;
+        }
+
+        // The cover MUST already be installed and MUST predate the first visible moment.
+        if (it.PreCoverState == LaunchIntent.PreCoverInstalling)
+        {
+            // The window is visible now: installing a picture from here on would paint the
+            // old desktop OVER a visible window (appear → rewind → fly). Refuse and kill it.
+            AbandonPreCover(it, "ghost-window-before-cover");
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=cover-not-installed");
+            return false;
+        }
+        if (it.PreCoverState != LaunchIntent.PreCoverInstalled || !ReferenceEquals(_preCoverIntent, it))
+        {
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=no-precover "
+                     + $"surface={it.SurfaceKind} item='{srcName}'");
+            return false;
+        }
+        var coverAt = it.PreCoverAtMs;
+        var firstVisibleAt = rec.FirstVisibleAtMs > 0 ? rec.FirstVisibleAtMs : now;
+        // Existing-window appearance: compare against the EVENT that announced it (its
+        // FirstVisibleAtMs is from the very first show, minutes or hours ago). A NEW
+        // window compares against its first visible moment.
+        var eventAt = eventTickMs > 0 ? eventTickMs : now;
+        var coverOk = activationShape
+            ? LaunchRules.CoverPrecedesActivation(coverAt, eventAt)
+            : LaunchRules.CoverPrecedesFirstShow(coverAt, firstVisibleAt);
+        if (!coverOk)
+        {
+            AbandonPreCover(it, "cover-after-visible");
+            Interlocked.Increment(ref _ghostLate);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=cover-after-visible "
+                     + $"coverAt={coverAt} firstVisibleAt={firstVisibleAt} eventAt={eventAt} activation={activationShape}");
+            return false;
+        }
+
+        var to = WindowHelpers.GetVisibleRect(hwnd);
+        if (!to.IsValid || !to.IsOnScreen || to.W < 80 || to.H < 60)
+        {
+            AbandonPreCover(it, "ghost-bad-rect");
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=bad-target-rect");
+            return false;
+        }
+
+        // Derive the icon square from the measured rect: the native ListView item cell
+        // for a desktop item, the measured taskbar button for a dock launch/show. Never
+        // an estimated box centred on the click point.
+        if (srcKind is not ("desktop-item" or "taskbar-button") || !srcRect.IsValid)
+        {
+            AbandonPreCover(it, "ghost-no-icon-rect");
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=no-icon-rect kind={srcKind}");
+            return false;
+        }
+        var dpi = LaunchGeometry.DesktopDpi(TaskbarLocator.DesktopListViewHwnd());
+        // A desktop item cell is icon + label (134px tall): the real icon square is the
+        // shell icon metric at this DPI (or the shell-fetched icon's own side). Starting
+        // from the whole cell jumped the first frame to nearly twice the icon's size.
+        var leadSide = it.LeadIconSide;
+        var iconSide = srcKind == "desktop-item" ? LaunchGeometry.DesktopSeedSide(dpi, leadSide) : 0;
+        var seed = LaunchGeometry.IconSeed(srcRect, it.Point, true, dpi, iconSide);
+        if (!seed.IsValid)
+        {
+            AbandonPreCover(it, "ghost-seed-invalid");
+            Interlocked.Increment(ref _ghostSkipped);
+            return false;
+        }
+
+        if (!it.TryAssign(hwnd))
+        {
+            var heldBy = it.AssignedHwnd;
+            if (!(OwnerYields(it, hwnd) && it.TryReassign(heldBy, hwnd)))
+            {
+                AbandonPreCover(it, "ghost-assigned-other");
+                Interlocked.Increment(ref _ghostSkipped);
+                Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=assigned-other assigned=0x{heldBy:X}");
+                return false;
+            }
+            Log.Info($"ghost 0x{hwnd:X} source={source}: intent={it.Seq} reassigned from never-visible 0x{heldBy:X}");
+        }
+        // A provisional binding that turned out to be the real main window is promoted
+        // to the owner now that it is visible.
+        if (rec.LaunchProvisional && it.AssignedHwnd == hwnd && LooksLikeMainWindow(rec))
+            rec.LaunchProvisional = false;
+        var host = TakePreCover(it, hwnd, source);
+        if (host == null)
+        {
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=precover-unavailable");
+            return false;
+        }
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
+        {
+            host.ClearGhost(hwnd);
+            ReleaseFlightHost(host);
+            Interlocked.Increment(ref _ghostSkipped);
+            Log.Info($"ghost skip 0x{hwnd:X} source={source} reason=thumbnail-register-failed");
+            return false;
+        }
+        if (!it.TryConsume())
+        {
+            host.ClearGhost(hwnd);
+            _engine.Unregister(thumb);
+            ReleaseFlightHost(host);
+            Interlocked.Increment(ref _consumeLost);
+            Log.Info($"open consume-lost 0x{hwnd:X} source={source} intent={it.Seq} (claim fields kept)");
+            return false;
+        }
+
+        var s = _settings;
+        var spec = new AnimSpec
+        {
+            SourceHwnd = hwnd,
+            From = seed,
+            To = to,
+            DurationMs = DurationOf(s.OpenDurationMs),
+            Curve = s.OpenCurveKind,
+            Overshoot = Math.Clamp(s.Overshoot, 0, 0.35),
+            StartOpacity = Math.Clamp(s.StartOpacity, 0.3, 1.0),
+            EndOpacity = 1.0,
+            FadeInFraction = 0,
+            FadeOutStartFraction = 1.0,
+        };
+        var splash = s.CardEnabled ? SplashCard.TryCreate(seed.Center, hwnd, spec.DurationMs) : null;
+
+        rec.BoundLaunch = it;
+        rec.LaunchKind = it.PressKind;
+        rec.LaunchPressSeq = it.LastPressSeq > 0 ? it.LastPressSeq : it.Seq;
+        rec.LaunchFgAtPress = it.ForegroundAtPress;
+        rec.LaunchLinked = true;
+        rec.Origin = it.Point;
+        rec.ClaimAnchorPoint = it.Point;
+        rec.ClaimAnchorTick = it.PressTick;
+        rec.ClaimAnchorRect = srcRect;
+        rec.RaiseGen++;
+        rec.ClaimStartMs = now;
+        rec.GhostPassive = activationShape;
+        if (activationShape)
+        {
+            // Passive: the shell already activated/restored/showed this existing window.
+            // Do NOT mark it as a user-started claim and never raise/activate it at the
+            // landing.
+            rec.ClaimStartedByUser = false;
+            rec.ClaimFgAtStart = NativeMethods.GetForegroundWindow();
+            rec.ClaimGestureAtStart = GestureSeq;
+        }
+        else
+        {
+            rec.ClaimStartedByUser = true;
+            rec.ClaimGestureAtStart = rec.LaunchPressSeq;
+            rec.ClaimFgAtStart = it.ForegroundAtPress != IntPtr.Zero
+                ? it.ForegroundAtPress
+                : NativeMethods.GetForegroundWindow();
+        }
+        rec.LastVisibleRect = to;
+        rec.OpenSpec = spec;
+        rec.EverAnimated = true;
+        rec.Animating = true;
+        rec.FlightKind = FlightOpen;
+        rec.FlightSeq = GestureSeq;
+        rec.AnimStartedMs = now;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
+        rec.Desired = DesiredState.Visible;
+        rec.Minimized = false;
+        rec.HiddenByApp = false;
+        rec.EverShown = true;
+        rec.TakeoverCancelled = true;
+        rec.Landing = false;
+        rec.LandingFreezeOk = true;
+        rec.LandingFreezeHow = "ghost-precover";
+        rec.LandingFreezeMs = 0;
+        if (rec.FirstVisibleAtMs == 0) rec.FirstVisibleAtMs = now;
+        Interlocked.Increment(ref _openAnimated);
+        Interlocked.Increment(ref _ghostsStarted);
+        AnchorSource = "ghost";
+        // Icon-lead: the actual desktop icon grows toward the window and cross-fades out
+        // while the DWM copy takes over. Purely visual, self-expiring.
+        var leadIcon = it.TakeLeadIcon();
+        if (leadIcon != null)
+        {
+            try
+            {
+                var lead = new IconLeadCard(leadIcon, seed, to);
+                rec.IconLead = lead;
+                spec.Lead = lead;
+                lead.Begin();
+                // Belt and braces: the engine hides it at the end of the fade; the
+                // watcher still drops it shortly after the flight it decorates.
+                PostOnHost((int)spec.DurationMs + 250, () =>
+                {
+                    if (ReferenceEquals(rec.IconLead, lead)) DropIconLead(rec);
+                });
+            }
+            catch (Exception ex)
+            {
+                leadIcon.Dispose();
+                Log.Debug($"open ghost 0x{hwnd:X}: icon-lead failed ({ex.Message})");
+            }
+        }
+        Log.Info($"open ghost 0x{hwnd:X} {rec.Tag} source={source} launch={it.PressKind} host=0x{host.Handle.ToInt64():X} "
+                 + $"passive={activationShape} age={now - it.PreCoverTick64}ms "
+                 + $"zorderFg=0x{NativeMethods.GetForegroundWindow().ToInt64():X} "
+                 + $"hostAboveFg={HostAboveForeground(host, NativeMethods.GetForegroundWindow())} "
+                 + $"coverAt={coverAt} firstVisibleAt={firstVisibleAt} preCover=true "
+                 + $"seed={seed.W:F0}x{seed.H:F0} from ({seed.X:F0},{seed.Y:F0}) -> "
+                 + $"({to.X:F0},{to.Y:F0} {to.W:F0}x{to.H:F0}) name='{srcName}' "
+                 + $"iconProbe=rect band=hot");
+        try
+        {
+            TakeOff(rec, host, thumb, spec, dwellRemoval: true, splash: splash, claimed: true, onOwned: () =>
+            {
+                rec.Animating = false;
+                rec.FlightKind = FlightNone;
+                rec.OpenSpec = null;
+                Log.Info($"flight open 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X} "
+                         + $"({spec.DurationMs:F0}ms planned"
+                         + (spec.Stalls > 0 ? $", {spec.Stalls} stalls absorbed" : "") + ") ghost=1");
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Info($"open ghost 0x{hwnd:X}: take-off failed ({ex.Message})");
+            try { host.ClearGhost(hwnd); } catch { }
+            if (_engine.IsRegistered(thumb)) _engine.Unregister(thumb);
+            rec.Animating = false;
+            rec.FlightKind = FlightNone;
+            rec.OpenSpec = null;
+            rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
+            rec.GhostPassive = false;
+            DropIconLead(rec);
+            rec.LandingFreezeOk = false;
+            rec.LandingFreezeHow = "";
+            ReleaseFlightHost(host);
+            return false;
+        }
+        return true;
     }
 
     /// <summary>
@@ -3611,6 +6117,11 @@ internal sealed class MotionOrchestrator : IDisposable
                     AnchorName = name;
                     AnchorSource = "desktop-item";
                     return srcRect.Center;
+                }
+                if (it.PressKind == "recent-click")
+                {
+                    AnchorSource = "recent-click";
+                    return it.Point;
                 }
                 if (it.PressKind == "desktop" || kind == "desktop-estimated")
                 {
@@ -3668,35 +6179,124 @@ internal sealed class MotionOrchestrator : IDisposable
     /// the intent's source is "press" and ResolveAnchor reports press-estimated at the
     /// press point — never icon-cache.
     /// </summary>
-    private static void ProbeDesktopItem(LaunchIntent intent)
+    private void ProbeDesktopItem(LaunchIntent intent)
     {
+        intent.MarkProbePending();
         var listView = intent.DesktopListView;
         if (listView == IntPtr.Zero)
         {
-            intent.SetSource(default, "desktop-estimated", string.Empty);
+            intent.MarkEstimated();
+            Log.Info($"desktop probe miss at ({intent.Point.X:F0},{intent.Point.Y:F0}) reason=no-listview");
             return;
         }
         _ = Task.Run(() =>
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                if (TaskbarLocator.TryGetDesktopItemAt(listView, intent.Point, out var rect, out var name))
+                if (TaskbarLocator.TryGetDesktopItemAt(listView, intent.Point, out var rect, out var name, out var why))
                 {
-                    intent.SetSource(rect, "desktop-item", name);
+                    intent.MarkDesktopItem(rect, name);
+                    // Start the capture FIRST (after the cached index has already done
+                    // so at press time): the icon lookup below must not sit in front of
+                    // the picture that has to exist before the window can appear.
+                    EnsureLaunchSnapshot(intent);
+                    try
+                    {
+                        // IShellItemImageFactory icon by the item's display name — fetched
+                        // HERE (background worker), never on the watcher thread.
+                        var realIcon = DesktopIcon.TryGet(name, 96);
+                        if (realIcon != null) intent.SetLeadIcon(realIcon);
+                    }
+                    catch { /* icon is cosmetic; the snapshot crop remains the fallback */ }
+                    Log.Info($"desktop probe ok at ({intent.Point.X:F0},{intent.Point.Y:F0}): "
+                             + $"name='{name}' iconRect=({rect.X:F0},{rect.Y:F0} {rect.W:F0}x{rect.H:F0}) "
+                             + $"reason={why} ms={sw.ElapsedMilliseconds} intent={intent.Seq}");
+                    _watcher.Host?.BeginOnHost(() => OnDesktopProbeCompleted(intent, rect, name, true));
                     return;
                 }
+                intent.MarkEstimated();
+                Log.Info($"desktop probe miss at ({intent.Point.X:F0},{intent.Point.Y:F0}) "
+                         + $"reason={why} ms={sw.ElapsedMilliseconds} intent={intent.Seq}");
+                _watcher.Host?.BeginOnHost(() => OnDesktopProbeCompleted(intent, default, "", false));
             }
-            catch { /* UIA is best-effort */ }
-            intent.SetSource(default, "desktop-estimated", string.Empty);
+            catch (Exception ex)
+            {
+                intent.MarkEstimated();
+                Log.Info($"desktop probe miss at ({intent.Point.X:F0},{intent.Point.Y:F0}) "
+                         + $"reason=exception:{ex.GetType().Name} ms={sw.ElapsedMilliseconds}");
+            }
         });
+    }
+
+    /// <summary>Watcher thread: the native ListView probe finished off-thread.
+    /// On success it backfills any window already bound to the intent (icon rect + name)
+    /// and gives a controlled BindLaunch to records created after the press that still
+    /// have no binding — setting the claim fields, not merely the anchor rect. On failure
+    /// the intent is already marked Unknown; it can never drive a ghost or activation.</summary>
+    private void OnDesktopProbeCompleted(LaunchIntent intent, DRect rect, string name, bool ok)
+    {
+        if (!ok)
+        {
+            AbandonPreCover(intent, "probe-failed");
+            return;
+        }
+        WindowRecord? namePick = null;
+        WindowRecord? anyPick = null;
+        foreach (var rec in _records.Values)
+        {
+            if (ReferenceEquals(rec.BoundLaunch, intent))
+            {
+                if (rect.IsValid) rec.ClaimAnchorRect = rect;
+                // The probe answered after this window already took off (frame 0 or 1
+                // only): re-align the seed to the measured icon before it visibly
+                // drifts from the icon it started on.
+                if (rect.IsValid && rec.Animating && rec.OpenSpec is { } liveSpec && liveSpec.FramesPushed <= 1)
+                {
+                    var leadSide = intent.LeadIconSide;
+                    var side = leadSide >= 16 ? Math.Min(leadSide, Math.Min(rect.W, rect.H)) : 0;
+                    var aligned = side > 0
+                        ? new DRect(rect.CenterX - side / 2.0, rect.Y, side, side)
+                        : LaunchGeometry.IconSeed(rect, intent.Point, true, 96);
+                    if (aligned.IsValid) liveSpec.From = aligned;
+                    if (aligned.IsValid && rec.IconLead is { } lead) lead.SetSeed(aligned);
+                }
+                continue;
+            }
+            if (rec.BoundLaunch != null || !NativeMethods.IsWindow(rec.Hwnd)) continue;
+            if (!IsCandidate(rec.Hwnd)) continue;   // never hand the launch to a helper/popup
+            if (rec.CreatedMs < intent.Tick64) continue;
+            if (intent.IsConsumed) continue;
+            var age = rec.CreatedMs - intent.PressTick;
+            if (age < 0 || age > LaunchBindMaxMs) continue;
+            var taken = intent.AssignedHwnd;
+            if (taken != IntPtr.Zero && taken != rec.Hwnd && !OwnerYields(intent, rec.Hwnd)) continue;
+            // A name match is rank 0 and owns the intent only when it came from the
+            // window's own title (or the window already looks like a main window);
+            // process-name-only and otherwise unmatched windows are provisional anchors.
+            if (LaunchNameMatches(intent, rec.Hwnd, out var probeTitle))
+            {
+                if ((probeTitle || LooksLikeMainWindow(rec)) && namePick == null) namePick = rec;
+                else if (anyPick == null) anyPick = rec;
+            }
+            else if (anyPick == null) anyPick = rec;
+        }
+        if (namePick != null) BindLaunchTo(namePick, intent, "probe-name", namePick.CreatedMs, assignOwner: true);
+        else if (anyPick != null) BindLaunchTo(anyPick, intent, "probe-late", anyPick.CreatedMs, assignOwner: false);
+        // If a pre-cover was waiting for the probe's snapshot, installing now still
+        // requires the window not to have become visible (TryInstallPreCover checks the
+        // intent's ownership and TTL; a visible window's handler has already killed it).
+        if (intent.PreCoverState == LaunchIntent.PreCoverInstalling)
+            TryInstallPreCover(intent, "probe-ready");
     }
 
     private static bool PressIsOnDesktop(DPoint pt)
     {
-        var h = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = (int)pt.X, Y = (int)pt.Y });
+        var h = TopWindowAtPressPoint(pt);
         if (h == IntPtr.Zero) return false;
         var root = NativeMethods.GetAncestor(h, NativeMethods.GA_ROOT);
-        var cls = WindowHelpers.GetClassName(root != IntPtr.Zero ? root : h);
+        var probe = root != IntPtr.Zero ? root : h;
+        var cls = WindowHelpers.GetClassName(probe);
         if (cls.Length == 0) cls = WindowHelpers.GetClassName(h);
         return cls is "Progman" or "WorkerW" or "SHELLDLL_DefView" or "SysListView32";
     }
@@ -3766,6 +6366,10 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         var s = _settings;
         var hwnd = rec.Hwnd;
+        // The pre-press cover is NOT dropped here: it keeps hiding the real window until
+        // the flight's copy takes over, and is then handed to the flight host (see the
+        // TakePreCover call below) so the window never pops out before the copy grows.
+        // A provisional helper binding must never touch the real window's cover.
         // this flight is the user focusing the window — pre-warm its taskbar-button
         // cache so a later minimize takes off/lands on the exact icon
         WarmTaskbarAnchor(hwnd);
@@ -3791,6 +6395,18 @@ internal sealed class MotionOrchestrator : IDisposable
             return;
         }
         rec.LastVisibleRect = to;
+        // Claim the live desktop launch intent BEFORE the anchor is resolved: a title
+        // that arrived late left BoundLaunch null, so the anchor fell back to the
+        // window centre and the claim looked like a background open.
+        if (rec.BoundLaunch == null && _preCoverIntent is { } liveIntent && IsLaunchTarget(liveIntent, hwnd))
+        {
+            rec.BoundLaunch = liveIntent;
+            rec.LaunchKind = liveIntent.PressKind;
+            rec.LaunchPressSeq = liveIntent.LastPressSeq > 0 ? liveIntent.LastPressSeq : liveIntent.Seq;
+            rec.LaunchLinked = true;
+            rec.LaunchFgAtPress = liveIntent.ForegroundAtPress;
+            if (!rec.Origin.HasValue) rec.Origin = liveIntent.Point;
+        }
 
         // "从哪来": resolved from the real click when there is one, otherwise from the
         // user's configured fallback. A cross-monitor origin would be wrong, so the
@@ -3805,8 +6421,78 @@ internal sealed class MotionOrchestrator : IDisposable
             && (bl.RouteHwnd == IntPtr.Zero || bl.RouteHwnd == hwnd))
             TaskbarLocator.RememberLaunch(hwnd, bl.RouteRect, bl.SnapshotAtMs);
 
-        if (!TryRegisterThumbnail(hwnd, out var thumb))
+        // The dim open is now genuinely taking off: consume the launch intent before the
+        // claim fields/layer are computed. Otherwise the intent stays live until its 2.2s
+        // timeout, and when this landing activates the target (RevealFrontAfterCover →
+        // OnForeground), FindActivationIntent matches the same press and plays a second
+        // LaunchGhost over the already-open window. The dim path needs no snapshot.
+        if (rec.BoundLaunch is { } bound
+            && (bound.AssignedHwnd == hwnd || LaunchNameMatches(bound, hwnd)))
         {
+            // Only the REAL window of the press consumes the intent: a provisional
+            // binding on a helper/startup window must not eat it before the main window
+            // appears (that left the main window with no launch at all).
+            var won = bound.TryConsume();
+            bound.DropSnapshot();
+            if (!won)
+            {
+                // The intent was already consumed (another window/activation won it).
+                // Keep every claim field this window was bound with — silently stripping
+                // them turned a launched window into a "background" one.
+                Interlocked.Increment(ref _consumeLost);
+                Log.Info($"open consume-lost 0x{hwnd:X} {rec.Tag}: intent={bound.Seq} already consumed (claim kept)");
+            }
+        }
+
+        // Claim facts must be live BEFORE the layer is chosen. Choosing HOT purely from
+        // "LaunchLinked" meant a launch whose user had already moved to another app (or
+        // whose foreground had changed before take-off) still flew on the topmost layer
+        // over the app they were using, and only went quiet at the landing.
+        rec.RaiseGen++;
+        rec.ClaimFgAtStart = rec.LaunchLinked && rec.LaunchFgAtPress != IntPtr.Zero
+            ? rec.LaunchFgAtPress
+            : NativeMethods.GetForegroundWindow();
+        rec.ClaimGestureAtStart = rec.LaunchLinked ? rec.LaunchPressSeq : GestureSeq;
+        rec.ClaimStartedByUser = rec.LaunchLinked;
+        rec.ClaimStartMs = Environment.TickCount64;
+        var claimAtStart = EvaluateClaim(rec);
+        // Host layer: ONLY an open the user is still watching flies, and it flies HOT.
+        // A Background/MovedOn open (a stale click that finally showed its window, or a
+        // window nobody launched) used to fly on the quiet layer where a foreground
+        // window hid it; it now goes straight back to native and is counted separately.
+        // Only a Background (no user gesture) or MovedOn (user already elsewhere)
+        // claim goes native. An unlinked launch (keyboard shortcut, another program
+        // launching a window, Start menu) is still a window the user caused to open:
+        // it flies hot like any other claimed open.
+        if (claimAtStart is Claim.Background or Claim.MovedOn)
+        {
+            Interlocked.Increment(ref _openSkippedStale);
+            rec.TakeoverCancelled = true;
+            rec.EverShown = true;
+            rec.LastSkip = "open-skipped-stale";
+            Log.Info($"open skipped-stale 0x{hwnd:X} {rec.Tag} claim={ClaimEvaluator.Reason(claimAtStart)} "
+                     + $"launch={rec.LaunchKind} linked={rec.LaunchLinked}");
+            if (rec.BoundLaunch is { } skipBound && ReferenceEquals(_preCoverIntent, skipBound))
+                AbandonPreCover(skipBound, "open-stale");
+            WindowDimmer.RestoreAsync(hwnd);
+            WindowDimmer.LiftTransitionsAsync(hwnd);
+            rec.TransitionsSuppressed = false;
+            return;
+        }
+        var host = AcquireFlightHost(true);
+        // Hand an already-installed cover for this launch onto the flight host BEFORE
+        // the copy is registered: the picture stays up while the copy grows out of the
+        // icon and is removed at the landing (never left over the window until the TTL).
+        if (rec.BoundLaunch is { } dimIntent
+            && ReferenceEquals(_preCoverIntent, dimIntent)
+            && (!rec.LaunchProvisional || IsLaunchTarget(dimIntent, hwnd)))
+        {
+            TakePreCover(dimIntent, hwnd, "dim-open", onto: host);
+        }
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
+        {
+            host.ClearGhost(hwnd);
+            ReleaseFlightHost(host);
             Log.Debug($"open skip 0x{hwnd:X}: thumbnail register failed");
             WindowDimmer.RestoreAsync(hwnd);
             WindowDimmer.LiftTransitionsAsync(hwnd);
@@ -3832,10 +6518,24 @@ internal sealed class MotionOrchestrator : IDisposable
         // It is also the only seed small enough to sit ON the bar without disturbing
         // its neighbours — so nothing needs lifting, and the flight has a real origin.
         // ------------------------------------------------------------------
+        // Seed from the actual thing clicked. The old open seed fitted the window's
+        // aspect inside a measured icon rect (76x46 at 200% DPI) or an estimated 76x46 —
+        // a wide sliver that did not cover the square desktop icon and read as a tiny
+        // window appearing next to it, not as the icon enlarging. The icon/button is
+        // square: start exactly on it and let the copy morph to the window's aspect.
         var startRect = ResolveOpenStartRect(to, anchor,
             anchorIsClick: AnchorSource is "taskbar-press" or "icon-cache" or "press"
-                           or "desktop-item" or "press-estimated",
+                           or "desktop-item" or "press-estimated" or "record" or "recent-click",
             measuredSource: AnchorRect);
+        if (AnchorSource is "desktop-item" or "taskbar-press" or "press-estimated")
+        {
+            var dpi = LaunchGeometry.DesktopDpi(TaskbarLocator.DesktopListViewHwnd());
+            var iconKnown = AnchorSource != "press-estimated" && AnchorRect.IsValid;
+            var iconSide = AnchorSource == "desktop-item"
+                ? LaunchGeometry.DesktopSeedSide(dpi)
+                : 0;
+            startRect = LaunchGeometry.IconSeed(iconKnown ? AnchorRect : default, anchor, iconKnown, dpi, iconSide);
+        }
 
         var spec = new AnimSpec
         {
@@ -3861,6 +6561,10 @@ internal sealed class MotionOrchestrator : IDisposable
             // easing) the control was imperceptible: OutQuint reaches e≈0.97 within 40%
             // of the flight, so even 30% opacity was back to 100% almost immediately and
             // users rightly concluded the slider did nothing.
+            // Hold the chosen opacity for 90% of the flight, then resolve to opaque in
+            // the last 10%. (39b63a4 set this to 1.0, which made the engine ignore the
+            // hold entirely; the settings preview and this comment both still promise
+            // the hold, so a 30% setting looked almost opaque within the first fifth.)
             FadeOutStartFraction = 1.0,
         };
         rec.OpenSpec = spec;
@@ -3873,21 +6577,38 @@ internal sealed class MotionOrchestrator : IDisposable
         // copy — not the card — is the first thing on screen anyway.
         var splash = s.CardEnabled ? SplashCard.TryCreate(anchor, hwnd, spec.DurationMs) : null;
 
+        // Icon-lead on the dim path too: the engine drives it on the copy's own frames.
+        var leadIcon = rec.BoundLaunch?.TakeLeadIcon();
+        if (leadIcon != null)
+        {
+            try
+            {
+                var lead = new IconLeadCard(leadIcon, startRect, to);
+                rec.IconLead = lead;
+                spec.Lead = lead;
+                lead.Begin();
+                PostOnHost((int)spec.DurationMs + 250, () =>
+                {
+                    if (ReferenceEquals(rec.IconLead, lead)) DropIconLead(rec);
+                });
+            }
+            catch (Exception ex)
+            {
+                leadIcon.Dispose();
+                Log.Debug($"open 0x{hwnd:X}: icon-lead failed ({ex.Message})");
+            }
+        }
+
         rec.EverAnimated = true;
         rec.Animating = true;
         rec.FlightKind = FlightOpen;
         rec.FlightSeq = GestureSeq;   // which gesture this flight answers to
         rec.AnimStartedMs = Environment.TickCount64;
-        rec.RaiseGen++;
-        rec.ClaimFgAtStart = rec.LaunchLinked && rec.LaunchFgAtPress != IntPtr.Zero
-            ? rec.LaunchFgAtPress
-            : NativeMethods.GetForegroundWindow();
-        rec.ClaimGestureAtStart = rec.LaunchLinked ? rec.LaunchPressSeq : GestureSeq;
-        rec.ClaimStartedByUser = rec.LaunchLinked || (rec.BoundLaunch != null && rec.BoundLaunch.Seq > 0 && rec.Origin.HasValue);
-        rec.ClaimStartMs = Environment.TickCount64;
+        rec.FlightHost = host;
+        rec.FlightHostDemoted = false;
         rec.Desired = DesiredState.Visible;
         Interlocked.Increment(ref _openAnimated);
-        TakeOff(rec, thumb, spec, dwellRemoval: true, onOwned: () =>
+        TakeOff(rec, host, thumb, spec, dwellRemoval: true, onOwned: () =>
         {
             rec.Animating = false;
             rec.FlightKind = FlightNone;
@@ -3897,21 +6618,23 @@ internal sealed class MotionOrchestrator : IDisposable
             // Info, not Debug: this one line is the field evidence for "this flight
             // looked steppy" — frames vs duration tells a smooth flight from a starved
             // one without asking the user to run with --verbose.
-            Log.Info($"flight open 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms "
+            Log.Info($"flight open 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X} "
                      + $"({spec.DurationMs:F0}ms planned"
                      + (spec.Stalls > 0 ? $", {spec.Stalls} stalls absorbed" : "") + ")");
             // the pixel hand-back is NOT here: BeginLanding owns it and runs it in the
             // right order (opacity → style → alignment → reveal). Doing a phase-1
             // restore from the completion as well used to race the hand-over.
-        }, splash: splash, claimed: rec.ClaimStartedByUser);
+        }, splash: splash, claimed: true);
         // Info, and carrying the effective parameters: this single line is the only way
         // to answer "I changed the settings and nothing happened" from field data —
         // curve, duration, seed scale, overshoot and opacity as the ANIMATOR got them,
         // not as the settings file claims.
-        Log.Info($"open anim 0x{hwnd:X} {rec.Tag} curve={spec.Curve} dur={spec.DurationMs:F0}ms "
+        Log.Info($"open anim 0x{hwnd:X} {rec.Tag} host=0x{host.Handle.ToInt64():X} curve={spec.Curve} dur={spec.DurationMs:F0}ms "
                  + $"seed={startRect.W:F0}x{startRect.H:F0} over={spec.Overshoot:F2} op={spec.StartOpacity:F2} "
                  + $"from ({startRect.X:F0},{startRect.Y:F0}) -> ({to.X:F0},{to.Y:F0} {to.W:F0}x{to.H:F0}) "
-                 + $"anchor={AnchorSource}@({anchor.X:F0},{anchor.Y:F0})"
+                 + $"anchor={AnchorSource}@({anchor.X:F0},{anchor.Y:F0}) launch={rec.LaunchKind} linked={rec.LaunchLinked}"
+                 + $" hot={host.IsHotLayer} hostAboveFg={HostAboveForeground(host, NativeMethods.GetForegroundWindow())} "
+                 + $"claim={ClaimEvaluator.Reason(claimAtStart)}"
                  + (AnchorRect.IsValid ? $" src={AnchorRect.W:F0}x{AnchorRect.H:F0}" : " src=estimated")
                  + (AnchorName.Length > 0 ? $" name='{AnchorName}'" : ""));
     }
@@ -3937,16 +6660,25 @@ internal sealed class MotionOrchestrator : IDisposable
     public bool AnimateOwnWindow(IntPtr hwnd, DPoint origin)
     {
         if (_shuttingDown || !_settings.Enabled) return false;
-        var host = _watcher.Host;
-        if (host == null || !NativeMethods.IsWindow(hwnd)) return false;
+        if (!NativeMethods.IsWindow(hwnd)) return false;
         // registered on the CALLING thread so this method can answer synchronously;
         // DWM thumbnail handles are process-wide, not thread-affine
-        if (!TryRegisterThumbnail(hwnd, out var thumb)) return false;
-        host.BeginOnHost(() => AnimateOwnWindowCore(hwnd, origin, thumb));
+        var host = AcquireFlightHost(true);
+        if (!TryRegisterThumbnailOn(host, hwnd, out var thumb))
+        {
+            ReleaseFlightHost(host);
+            return false;
+        }
+        if (!host.BeginOnHost(() => AnimateOwnWindowCore(hwnd, origin, thumb, host)))
+        {
+            _engine.Unregister(thumb);
+            ReleaseFlightHost(host);
+            return false;
+        }
         return true;
     }
 
-    private void AnimateOwnWindowCore(IntPtr hwnd, DPoint origin, IntPtr thumb)
+    private void AnimateOwnWindowCore(IntPtr hwnd, DPoint origin, IntPtr thumb, OverlayHost host)
     {
         WindowRecord? rec = null;
         try
@@ -3955,12 +6687,14 @@ internal sealed class MotionOrchestrator : IDisposable
             if (_shuttingDown || !s.Enabled || !NativeMethods.IsWindow(hwnd))
             {
                 _engine.Unregister(thumb);
+                ReleaseFlightHost(host);
                 return;
             }
             var to = WindowHelpers.GetVisibleRect(hwnd);
             if (!to.IsValid || to.W < 80 || to.H < 60)
             {
                 _engine.Unregister(thumb);
+                ReleaseFlightHost(host);
                 return;
             }
 
@@ -3997,6 +6731,8 @@ internal sealed class MotionOrchestrator : IDisposable
             rec.ClaimStartMs = Environment.TickCount64;
             rec.ClaimAnchorPoint = origin;
             rec.ClaimAnchorTick = Environment.TickCount64;
+            rec.FlightHost = host;
+            rec.FlightHostDemoted = false;
 
             Interlocked.Increment(ref rec.DimPending);
             WindowDimmer.HideAsyncOnScreen(hwnd, ok =>
@@ -4013,20 +6749,23 @@ internal sealed class MotionOrchestrator : IDisposable
                 {
                     Log.Debug("self animation: dim refused — native show");
                     _engine.Unregister(thumb);
+                    ReleaseFlightHost(host);
                     rec.Animating = false;
                     rec.FlightKind = FlightNone;
                     rec.OpenSpec = null;
+                    rec.FlightHost = null;
                     return;
                 }
                 if (_shuttingDown)
                 {
                     _engine.Unregister(thumb);
+                    ReleaseFlightHost(host);
                     WindowDimmer.RestoreAsync(hwnd);
                     return;
                 }
                 rec.DimOk = true;
                 rec.TransitionsSuppressed = true;
-                TakeOff(rec, thumb, spec, dwellRemoval: true, onOwned: () =>
+                TakeOff(rec, host, thumb, spec, dwellRemoval: true, onOwned: () =>
                 {
                     rec.Animating = false;
                     rec.FlightKind = FlightNone;
@@ -4040,10 +6779,10 @@ internal sealed class MotionOrchestrator : IDisposable
                         Log.Debug("self animation: window ended up iconic — restoring");
                         _ = NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_SHOWNOACTIVATE);
                     }
-                    Log.Info($"flight self 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms "
+                    Log.Info($"flight self 0x{hwnd:X} {spec.FramesPushed}f {spec.ActualMs:F0}ms host=0x{host.Handle.ToInt64():X} "
                              + $"({spec.DurationMs:F0}ms planned)");
                 });
-                Log.Info($"self anim 0x{hwnd:X} curve={spec.Curve} dur={spec.DurationMs:F0}ms "
+                Log.Info($"self anim 0x{hwnd:X} host=0x{host.Handle.ToInt64():X} curve={spec.Curve} dur={spec.DurationMs:F0}ms "
                          + $"seed={startRect.W:F0}x{startRect.H:F0} from "
                          + $"({startRect.X:F0},{startRect.Y:F0})");
                 });
@@ -4053,136 +6792,285 @@ internal sealed class MotionOrchestrator : IDisposable
         {
             Log.Error($"self animation failed: {ex.Message}");
             _engine.Unregister(thumb);
+            ReleaseFlightHost(host);
             if (rec != null)
             {
                 rec.Animating = false;
                 rec.FlightKind = FlightNone;
                 rec.OpenSpec = null;
+                rec.FlightHost = null;
             }
             WindowDimmer.RestoreAsync(hwnd);
         }
     }
 
-    /// <summary>
-    /// Marks a flight as in flight: shows the overlay (thumbnails do not render onto a
-    /// hidden destination) and re-asserts its topmost z-order, throttled — a full
-    /// desktop SetWindowPos per flight is pure hot-path overhead when the overlay is
-    /// already up and nobody has covered it.
-    /// </summary>
-    private void BeginFlight(IntPtr target, bool claimed)
+    private List<OverlayHost> HotHostCandidates(OverlayHost? avoid = null)
     {
-        Interlocked.Increment(ref _flights);
-        // any flight raises the overlay above everything — a parked copy would then be
-        // sitting ON TOP of its window instead of behind it
+        var list = new List<OverlayHost>(4);
+        void Add(OverlayHost? h)
+        {
+            if (h == null || ReferenceEquals(h, avoid) || list.Contains(h)) return;
+            list.Add(h);
+        }
+        // Order: the verified working host, the watcher's primary host, then the rest of
+        // the hot pool. Every candidate is actually shown and checked before it is used.
+        Add(_workingHot);
+        Add(_watcher.Host);
+        foreach (var h in _watcher.HotHosts) Add(h);
+        return list;
+    }
+
+    private OverlayHost? AcquireUsableHotHost(OverlayHost? avoid, out string why)
+    {
+        why = "no-hot-host";
+        foreach (var h in HotHostCandidates(avoid))
+        {
+            try
+            {
+                if (h.TryShowForFlight(IntPtr.Zero, claimed: true, out var verdict))
+                {
+                    why = verdict;
+                    lock (_hostGate) { _hostFlights.TryGetValue(h, out var n); _hostFlights[h] = n + 1; }
+                    Log.Info($"host pick 0x{h.Handle.ToInt64():X} {verdict} (failover)");
+                    return h;
+                }
+                why = verdict;
+                Log.Info($"host probe 0x{h.Handle.ToInt64():X} unusable (failover): {verdict}");
+            }
+            catch (Exception ex)
+            {
+                why = ex.Message;
+                Log.Info($"host probe 0x{h.Handle.ToInt64():X} failed (failover): {ex.Message}");
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Acquires a flight layer: a HOT topmost host for minimize/restore/claimed
+    /// opens, or the QUIET normal-band host for background opens. Every hot candidate is
+    /// actually shown and verified (visible + topmost) here; the first one that passes is
+    /// counted and returned, and a failed host is skipped instead of hiding the flight.
+    /// The counter is released exactly once by the flight's EndFlight.</summary>
+    private OverlayHost AcquireFlightHost(bool hot)
+    {
+        if (hot)
+        {
+            var lastWhy = "no-hot-host";
+            var tried = 0;
+            foreach (var h in HotHostCandidates())
+            {
+                tried++;
+                try
+                {
+                    if (h.TryShowForFlight(IntPtr.Zero, claimed: true, out var verdict))
+                    {
+                        lock (_hostGate) { _hostFlights.TryGetValue(h, out var n); _hostFlights[h] = n + 1; }
+                        _workingHot = h;
+                        Log.Info($"host pick 0x{h.Handle.ToInt64():X} {verdict}");
+                        return h;
+                    }
+                    lastWhy = verdict;
+                    Log.Info($"host probe 0x{h.Handle.ToInt64():X} unusable: {verdict}");
+                }
+                catch (Exception ex)
+                {
+                    lastWhy = ex.Message;
+                    Log.Info($"host probe 0x{h.Handle.ToInt64():X} failed: {ex.Message}");
+                }
+            }
+            Log.Info($"WARN host unusable: {tried} hot candidate(s) failed validation ({lastWhy})");
+            var fallback = _workingHot ?? _watcher.Host!;
+            lock (_hostGate) { _hostFlights.TryGetValue(fallback, out var n); _hostFlights[fallback] = n + 1; }
+            return fallback;
+        }
+        var pick = _watcher.QuietHost ?? _watcher.Host!;
+        lock (_hostGate) { _hostFlights.TryGetValue(pick, out var n); _hostFlights[pick] = n + 1; }
+        return pick;
+    }
+
+    /// <summary>Watcher thread (via engine Pump). Moves a running flight off a hot host
+    /// that failed its repair attempts: register the same window on another verified hot
+    /// host, paint the exact current frame there before dropping the old copy, transfer
+    /// any cover picture, then hand the flight's host accounting to the new layer.</summary>
+    private void FailoverFlightHost(AnimSpec spec, string phase)
+    {
+        if (_shuttingDown) return;
+        var oldHost = spec.Host;
+        if (oldHost == null || !oldHost.IsHotLayer) return;
+        if (!_records.TryGetValue(spec.SourceHwnd, out var rec) || !rec.Animating) return;
+        if (!ReferenceEquals(rec.FlightHost, oldHost)) return;
+        if (rec.FlightState is not FlightState st || st.AnimId == 0) return;
+
+        var newHost = AcquireUsableHotHost(oldHost, out var why);
+        if (newHost == null)
+        {
+            Log.Info($"host failover 0x{rec.Hwnd:X} from=0x{oldHost.Handle.ToInt64():X} to=none ({why})");
+            return;
+        }
+        if (!TryRegisterThumbnailOn(newHost, rec.Hwnd, out var newThumb))
+        {
+            ReleaseFlightHost(newHost);
+            Log.Info($"host failover 0x{rec.Hwnd:X} from=0x{oldHost.Handle.ToInt64():X} to=0x{newHost.Handle.ToInt64():X} register-failed");
+            return;
+        }
+        var rect = spec.PushedRect.IsValid ? spec.PushedRect : spec.From;
+        var opacity = spec.LastOpacityBytes;
+        if (!_engine.SwapThumb(st.AnimId, st.Thumb, newThumb, newHost, rect, opacity))
+        {
+            _engine.Unregister(newThumb);
+            ReleaseFlightHost(newHost);
+            Log.Info($"host failover 0x{rec.Hwnd:X} from=0x{oldHost.Handle.ToInt64():X} to=0x{newHost.Handle.ToInt64():X} swap-failed");
+            return;
+        }
+        // Carry any pre-cover ghost to the new layer before the old layer parks.
+        var cover = oldHost.TakeGhost(rec.Hwnd);
+        if (cover != null && !newHost.InstallGhost(rec.Hwnd, cover, 4000))
+            cover.Dispose();
+        st.Thumb = newThumb;
+        rec.FlightHost = newHost;
+        rec.FlightHostDemoted = false;
+        st.Flight.Redirect(() => EndFlight(newHost));
+        _workingHot = newHost;
+        ReleaseFlightHost(oldHost);
+        Log.Info($"host failover 0x{rec.Hwnd:X} from=0x{oldHost.Handle.ToInt64():X} "
+                 + $"to=0x{newHost.Handle.ToInt64():X} phase={phase} frames={spec.FramesPushed}");
+    }
+
+    /// <summary>Shows the layer for a flight: hot = topmost, quiet = directly below the
+    /// foreground. Unparks the separate parked copy (it has its own layer now).</summary>
+    private void BeginFlight(OverlayHost host, IntPtr target, bool claimed)
+    {
         UnparkCopy();
-        var host = _watcher.Host;
-        if (host == null) return;
-        // Place the layer in the target's band: claimed above fg/taskbar, background
-        // below the foreground. UNCONDITIONAL placement each flight (a queued hide from
-        // a previous flight could otherwise land after this show).
         host.ShowForFlight(target, claimed);
     }
 
-    /// <summary>
-    /// Releases a flight. The overlay is hidden the moment the LAST copy leaves the
-    /// screen: a hidden window cannot be turned into a full-screen "(not responding)"
-    /// ghost by a stalled watcher, and DWM stops compositing a full-desktop surface
-    /// while nothing animates.
-    /// </summary>
-    private void EndFlight()
+    /// <summary>Releases one flight from its layer. When that layer's last flight ends
+    /// the layer parks itself (drop topmost first for hot) and re-arms the pre-park for
+    /// whatever is foreground now.</summary>
+    private bool DecrementHost(OverlayHost host)
     {
-        var n = Interlocked.Decrement(ref _flights);
-        if (n <= 0)
+        lock (_hostGate)
         {
-            // a stray double-release must never wedge the counter negative forever —
-            // that would pin the full-screen overlay above every window until exit
-            if (n < 0) Interlocked.Exchange(ref _flights, 0);
-            // PARK, do not hide: a hide costs DWM a 16ms surface allocation on the next
-            // flight, and that allocation lands exactly where the user is watching
-            try { _watcher.Host?.ParkIdle(); }
-            catch (ObjectDisposedException) { } // exit raced a dwell tick: nothing left to park
-            catch (InvalidOperationException) { }
-            // RE-ARM THE PRE-PARK for whatever is foreground now.
-            //
-            // BeginFlight() unparked the copy and OnForeground() is the only other place
-            // that re-parks. So after a flight the window in front had NO copy standing
-            // behind it until the user happened to click something else — and the next
-            // minimize could only start one composition AFTER the window vanished, which
-            // is the single frame of desktop showing through: "有时候闪一下". Parking here
-            // makes the pre-park unconditional instead of a side effect of a foreground
-            // change that may never come.
-            var fg = _currentFg;
-            if (fg != IntPtr.Zero) _watcher.Host?.BeginOnHost(() => ApplyPark(fg));
+            var n = _hostFlights.GetValueOrDefault(host, 0) - 1;
+            if (n > 0) { _hostFlights[host] = n; return false; }
+            _hostFlights.Remove(host);
+            return true;
         }
     }
 
-    /// <summary>Exactly-once release for one flight's overlay accounting. Three
-    /// completion styles meet here - immediate (minimize), delayed-cover (the 150ms
-    /// landing dwell) and exception (the engine swallows callback throws, so the
-    /// balance has to be restored by us). Centralised because the copy-pasted
-    /// local-function version had its claim order inverted once already.</summary>
+    /// <summary>Releases a host acquired for a flight that never took off.</summary>
+    private void ReleaseFlightHost(OverlayHost? host)
+    {
+        if (host == null) return;
+        if (!DecrementHost(host)) return;
+        if (RefuseParkWhileLive(host, "release")) return;
+        try { host.ParkIdle(); } catch (ObjectDisposedException) { } catch (InvalidOperationException) { }
+    }
+
+    private void EndFlight(OverlayHost host)
+    {
+        if (!DecrementHost(host)) return;
+        if (!RefuseParkWhileLive(host, "end"))
+        {
+            try { host.ParkIdle(); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+        var fg = _currentFg;
+        if (fg != IntPtr.Zero && !_shuttingDown)
+            _watcher.Host?.BeginOnHost(() => ApplyPark(fg));
+    }
+
+    /// <summary>A late/stale host release must never park a layer that still carries a
+    /// running copy: parking drops topmost and sends the layer to the bottom of the
+    /// z-order, which is exactly the "动画中途被前台挡住" failure. When a record still
+    /// flies/lands/primed on this host the park is refused and the caller is captured.</summary>
+    private bool RefuseParkWhileLive(OverlayHost host, string source)
+    {
+        OverlayHost? owner = null;
+        foreach (var kv in _records)
+        {
+            var r = kv.Value;
+            if (!ReferenceEquals(r.FlightHost, host)) continue;
+            if (!(r.Animating || r.Landing || r.Primed)) continue;
+            owner = host;
+            break;
+        }
+        if (owner == null) return false;
+        Log.Info($"park-refused-live-flight host=0x{host.Handle.ToInt64():X} via={source}\n{Environment.StackTrace}");
+        return true;
+    }
+
+    /// <summary>Exactly-once release for one flight's overlay accounting.</summary>
     internal sealed class Flight
     {
-        private readonly Action _release;
+        private Action _release;
         private int _state; // 0 live, 1 scheduled, 2 done
         public Flight(Action release) => _release = release;
+        /// <summary>Watcher thread. A host failover hands the flight's eventually-once
+        /// release to the new layer so the old layer is balanced now and the new one is
+        /// parked when the flight actually ends.</summary>
+        public void Redirect(Action release)
+        {
+            if (Volatile.Read(ref _state) == 2) return;
+            _release = release;
+        }
         public void MarkScheduled() => Interlocked.Exchange(ref _state, 1);
         public void End() { if (Interlocked.Exchange(ref _state, 2) != 2) _release(); }
         public void EndIfLive() { if (Interlocked.CompareExchange(ref _state, 2, 0) == 0) _release(); }
-        /// <summary>True once this flight's overlay accounting was released. A delayed
-        /// guard must check it BEFORE trusting a thumbnail handle: DWM recycles handle
-        /// values, and unregistering a recycled one kills a newer flight's copy.</summary>
         public bool IsDone => Volatile.Read(ref _state) == 2;
     }
 
-    /// <summary>
-    /// Shared flight take-off: paints frame zero on this thread (before the animator
-    /// can ever wake), starts the flight, and wires the exactly-once overlay release
-    /// around the completion. The three flows differ only in what happens while the
-    /// completion still owns the record (<paramref name="onOwned"/>) and in how the
-    /// covering copy leaves: minimize unregisters immediately (the copy already faded
-    /// to zero on the icon — nothing needs covering), open/restore keep it for a
-    /// 150ms dwell so the two-phase hand-over swaps the window's state UNDER the copy.
-    /// Centralised because the copy-pasted local-function version had its claim order
-    /// inverted once already in an earlier inline copy, which ate the scheduled
-    /// state and pinned the overlay visible).
-    /// </summary>
-    private void TakeOff(WindowRecord rec, IntPtr thumb, AnimSpec spec, bool dwellRemoval,
-        Action? onOwned = null, SplashHandle? splash = null, bool claimed = true)
+    /// <summary>Shared flight take-off: paints frame zero on this thread (before the
+    /// animator can wake), starts the flight and wires the exactly-once overlay release.
+    /// <paramref name="releaseAdopted"/> is an old copy kept visible until the new one is
+    /// primed, then unregistered (no blank gap at a reversal).</summary>
+    private void TakeOff(WindowRecord rec, OverlayHost host, IntPtr thumb, AnimSpec spec, bool dwellRemoval,
+        Action? onOwned = null, SplashHandle? splash = null, bool claimed = true, IntPtr releaseAdopted = default)
     {
-        var flight = PrimeFlight(thumb, spec, false, claimed);
+        Flight flight;
+        try { flight = PrimeFlight(host, thumb, spec, false, claimed); }
+        catch
+        {
+            _engine.Unregister(thumb);
+            if (releaseAdopted != IntPtr.Zero && _engine.IsRegistered(releaseAdopted))
+                _engine.Unregister(releaseAdopted);
+            throw;
+        }
+        if (releaseAdopted != IntPtr.Zero) _engine.Unregister(releaseAdopted);
         WireFlight(rec, thumb, spec, flight, dwellRemoval, onOwned, splash);
     }
 
-    /// <summary>
-    /// Puts the overlay up and paints frame zero — without starting the animator.
-    ///
-    /// A flight's first frame is a copy of the window drawn ON the window, i.e. pixels
-    /// the user is already looking at. Doing this BEFORE the window is hidden is what
-    /// makes the minimize path flash-free: the screen never contains a frame with
-    /// neither the window nor its copy (see OnMinimizeStart). The returned
-    /// <see cref="Flight"/> owns the overlay accounting and must be wired with
-    /// <see cref="WireFlight"/> or released directly.
-    /// </summary>
-    private Flight PrimeFlight(IntPtr thumb, AnimSpec spec, bool alreadyOnScreen = false, bool claimed = true)
+    private sealed class FlightState
+    {
+        public long AnimId;
+        public IntPtr Thumb;
+        public AnimSpec Spec = null!;
+        public required Flight Flight;
+        public bool DwellRemoval;
+        public Action? OnOwned;
+        public SplashHandle? Splash;
+    }
+
+    /// <summary>Puts the layer up and paints frame zero — without starting the animator.</summary>
+    private Flight PrimeFlight(OverlayHost host, IntPtr thumb, AnimSpec spec, bool alreadyOnScreen = false, bool claimed = true)
     {
         if (alreadyOnScreen)
         {
-            // the copy is already composited exactly where the flight starts: no show, no
-            // property write, nothing that could cost a composition
-            Interlocked.Increment(ref _flights);
             spec.PushedRect = spec.From;
-            return new Flight(EndFlight);
+            return new Flight(() => EndFlight(host));
         }
         var t0 = Environment.TickCount64;
-        BeginFlight(spec.SourceHwnd, claimed);
+        spec.Host = host;
+        spec.HostFailover = FailoverFlightHost;
+        BeginFlight(host, spec.SourceHwnd, claimed);
         var t1 = Environment.TickCount64;
         try { _engine.Prime(thumb, spec); }
-        catch { EndFlight(); throw; } // a Prime throw would strand the flight counter
+        catch { EndFlight(host); throw; }
         var t2 = Environment.TickCount64;
         if (Log.Verbose && (t1 - t0 > 3 || t2 - t1 > 3))
             Log.Debug($"prime cost: show={t1 - t0}ms props={t2 - t1}ms");
-        return new Flight(EndFlight);
+        return new Flight(() => EndFlight(host));
     }
 
     /// <summary>Starts the animator for a copy that is already on screen.</summary>
@@ -4191,50 +7079,108 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         // an adopter (interruption hand-over) releases this when it takes the copy over
         rec.FlightRelease = flight.End;
-        long animId = 0;
-        animId = _engine.Play(thumb, spec, natural =>
+        var st = new FlightState
         {
-            var owned = false;
-            try
-            {
-                // watcher thread — natural completion OR cancel (window died / hid).
-                // Record bookkeeping is only touched if this is still the animation
-                // that owns the window; a superseded completion must not clear a
-                // newer flight.
-                if (rec.AnimId == animId)
-                {
-                    owned = true;
-                    onOwned?.Invoke();
-                }
-                splash?.Dissolve();
-
-                if (!dwellRemoval)
-                {
-                    // minimize: the copy already faded to zero ON the icon and the dim
-                    // stays with the minimized window — there is nothing to reveal
-                    _engine.Unregister(thumb);
-                    flight.End();
-                    return;
-                }
-
-                // natural == false means Cancel(): a newer gesture (minimize / restore /
-                // a fresh show) took the window over. It owns the dim now; restoring
-                // anything here would make a window visible mid-ITS-animation.
-                if (!natural || !owned || _shuttingDown || !_settings.Enabled)
-                {
-                    _engine.Unregister(thumb);
-                    flight.End();
-                    return;
-                }
-
-                // Claim the release BEFORE scheduling anything: from here on the
-                // hand-over owns the flight and the finally must not double-release.
-                flight.MarkScheduled();
-                BeginLanding(rec, thumb, spec, flight);
-            }
-            finally { flight.EndIfLive(); }
-        });
+            Thumb = thumb,
+            Spec = spec,
+            Flight = flight,
+            DwellRemoval = dwellRemoval,
+            OnOwned = onOwned,
+            Splash = splash,
+        };
+        rec.FlightState = st;
+        long animId = 0;
+        animId = _engine.Play(thumb, spec, natural => HandleFlightCompletion(rec, st, natural));
+        st.AnimId = animId;
         rec.AnimId = animId;
+    }
+
+    private void HandleFlightCompletion(WindowRecord rec, FlightState st, bool natural)
+    {
+        var owned = false;
+        try
+        {
+            // A late completion for a flight already settled by a fallback branch (the
+            // record's FlightState was cleared) must only reclaim its resources and never
+            // run landing/onOwned over a newer state.
+            if (!ReferenceEquals(rec.FlightState, st))
+            {
+                _engine.Unregister(st.Thumb);
+                st.Flight.End();
+                return;
+            }
+            // watcher thread — natural completion OR cancel (window died / hid).
+            // Record bookkeeping is only touched if this is still the animation
+            // that owns the window; a superseded completion must not clear a
+            // newer flight.
+            if (rec.AnimId == st.AnimId)
+            {
+                owned = true;
+                st.OnOwned?.Invoke();
+            }
+            st.Splash?.Dissolve();
+
+            if (!st.DwellRemoval)
+            {
+                // minimize: the copy already faded to zero ON the icon and the dim
+                // stays with the minimized window — there is nothing to reveal
+                _engine.Unregister(st.Thumb);
+                st.Flight.End();
+                return;
+            }
+
+            // natural == false means Cancel(): a newer gesture (minimize / restore /
+            // a fresh show) took the window over. It owns the dim now; restoring
+            // anything here would make a window visible mid-ITS-animation.
+            if (!natural || !owned || _shuttingDown || !_settings.Enabled)
+            {
+                // A cancelled LaunchGhost still owns a full-screen pre-press cover on
+                // its host. Drop it with the copy; otherwise a cancelled open leaves
+                // the desktop frozen on the snapshot until the TTL/next flight.
+                if (rec.FlightHost is { } ghostHost && ghostHost.HasGhost(rec.Hwnd))
+                {
+                    ghostHost.ClearGhost(rec.Hwnd);
+                    rec.LandingFreezeOk = false;
+                    rec.LandingFreezeHow = "";
+                }
+                rec.GhostPassive = false;
+                DropIconLead(rec);
+                _engine.Unregister(st.Thumb);
+                st.Flight.End();
+                if (rec.FlightHost != null && !rec.Animating && !rec.Landing)
+                {
+                    rec.FlightHost = null;
+                    rec.FlightHostDemoted = false;
+                }
+                return;
+            }
+
+            // Claim the release BEFORE scheduling anything: from here on the
+            // hand-over owns the flight and the finally must not double-release.
+            st.Flight.MarkScheduled();
+            BeginLanding(rec, st.Thumb, st.Spec, st.Flight);
+        }
+        finally { st.Flight.EndIfLive(); }
+    }
+
+    /// <summary>Reverses the currently running flight IN PLACE on the same thumbnail and
+    /// host (see AnimationEngine.Retarget): swaps the shared FlightState's spec and
+    /// completion behaviour so the next frames fly the new direction with no copy gap.</summary>
+    private bool RetargetFlight(WindowRecord rec, AnimSpec spec, bool dwellRemoval, Action? onOwned)
+    {
+        var st = rec.FlightState as FlightState;
+        if (st == null || rec.AnimId == 0 || rec.FlightHost == null) return false;
+        spec.Host = rec.FlightHost;
+        spec.HostFailover = FailoverFlightHost;
+        if (!_engine.Retarget(rec.AnimId, spec)) return false;
+        if (spec.Lead == null && rec.IconLead != null) DropIconLead(rec);
+        st.Spec = spec;
+        st.DwellRemoval = dwellRemoval;
+        st.OnOwned = onOwned;
+        st.Splash?.Dissolve();
+        st.Splash = null;
+        rec.OpenSpec = spec;
+        return true;
     }
 
     /// <summary>
@@ -4255,6 +7201,11 @@ internal sealed class MotionOrchestrator : IDisposable
         release?.Invoke();
         rec.OpenSpec = null;
         if (rec.FlightKind == FlightMinimize) rec.FlightKind = FlightNone;
+        if (!rec.Animating && !rec.Landing)
+        {
+            rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
+        }
     }
 
     /// <summary>
@@ -4291,9 +7242,22 @@ internal sealed class MotionOrchestrator : IDisposable
         rec.LandingThumb = thumb;
         rec.LandingSpec = spec;
         rec.LandingRelease = flight.End;
+        rec.LandingStartMs = Environment.TickCount64;
+        // A LaunchGhost already installed its pre-press cover before take-off. Keep that
+        // label so the landing log names the real cover instead of "none"; ordinary open
+        // landings install their freeze later (RevealWhenStable) and start blank here.
+        var ghostCover = rec.FlightHost?.HasGhost(rec.Hwnd) == true;
+        rec.LandingFreezeOk = ghostCover;
+        rec.LandingFreezeHow = ghostCover ? "ghost-snapshot" : "";
+        rec.LandingFreezeMs = 0;
         PostOnHost(4000, () => LandingRescue(rec, thumb, flight, 0, lg));
 
         rec.Landing = true;
+        // MUST run after Landing=true: onOwned has already cleared Animating before
+        // calling BeginLanding, so ReflowFlightLayers' "!Animating && !Landing" guard used
+        // to skip this very landing. A MovedOn restore/open therefore stayed on the hot
+        // layer for the whole hold and only went quiet in FinishReveal.
+        ReflowFlightLayers(NativeMethods.GetForegroundWindow());
         LandRestoreVisual(rec, thumb, spec, flight, 0, coverUntil);
     }
 
@@ -4328,9 +7292,9 @@ internal sealed class MotionOrchestrator : IDisposable
         {
             if (elapsed < FirstPaint.MaxHoldMs)
             {
-                // our own restore has not taken yet: keep the cover, only re-show (never
-                // arm a second raise chain from here)
-                ShowGuarded(hwnd, NativeMethods.SW_RESTORE);
+                // our own restore has not taken yet: keep the cover, only re-show
+                // non-activating under the cover (never arm a raise chain here)
+                ShowGuarded(hwnd, NativeMethods.SW_SHOWNOACTIVATE);
                 var delay = (int)Math.Clamp(FirstPaint.MaxHoldMs - elapsed, 4, FirstPaint.PollMs);
                 PostOnHost(delay, () => WaitForFirstPaint(rec, thumb, spec, flight, gen, lg, host, startMs));
                 return;
@@ -4346,8 +7310,6 @@ internal sealed class MotionOrchestrator : IDisposable
             var delta = spec.PushedRect.IsValid ? RectDelta(live, spec.PushedRect) : 0.0;
             if (delta > 1.0 && elapsed < FirstPaint.MaxHoldMs + 160)
             {
-                // Align the cover to the live rectangle, give the aligned picture one
-                // composition to present, then re-check.
                 host.AlignFreeze(hwnd, live);
                 spec.PushedRect = live;
                 PostOnHost(FrameWaitMs(), () => WaitForFirstPaint(rec, thumb, spec, flight, gen, lg, host, startMs));
@@ -4362,10 +7324,19 @@ internal sealed class MotionOrchestrator : IDisposable
             rec.LandingRelease = null;
         }
         rec.Landing = false;
-        flight.End();
+        if (!flight.IsDone) flight.End();
+        var total = Environment.TickCount64 - rec.LandingStartMs;
         Log.Info($"landing 0x{hwnd:X}: revealed after {elapsed}ms (fixed hold {hold}ms, ceiling {FirstPaint.MaxHoldMs}ms, "
-                 + $"{spec.PushedRect.W:F0}x{spec.PushedRect.H:F0}) dir=restore source=fixed-hold");
+                 + $"{spec.PushedRect.W:F0}x{spec.PushedRect.H:F0}) dir=restore source=fixed-hold "
+                 + $"freeze={rec.LandingFreezeHow} freezeMs={rec.LandingFreezeMs} dim=off band={BandOf(rec)} total={total}ms");
+        var fg = NativeMethods.GetForegroundWindow();
+        rec.LastPresentedAtMs = Environment.TickCount64;
         RevealFrontAfterCover(rec, "restore-landing");
+        rec.GhostPassive = false;
+        DropIconLead(rec);
+        rec.FlightHost = null;
+        rec.FlightHostDemoted = false;
+        Log.Debug($"landing 0x{hwnd:X}: reveal tail targetFg=0x{fg:X} raised={NativeMethods.GetForegroundWindow() == hwnd}");
         PublishRoutes();
     }
 
@@ -4375,11 +7346,15 @@ internal sealed class MotionOrchestrator : IDisposable
         if (lg >= 0 && rec.LandingGen != lg) return;
         Interlocked.Increment(ref _openCancelled);
         var hwnd = rec.Hwnd;
-        try { _watcher.Host?.ClearFreeze(hwnd); } catch (ObjectDisposedException) { }
+        // clear on the landing's own layer AND every other layer (a reversal may have
+        // already moved layers)
+        DropVisualCover(rec);
         if (rec.LandingSpec != null) { rec.LandingThumb = IntPtr.Zero; rec.LandingSpec = null; rec.LandingRelease = null; }
         rec.Landing = false;
         if (thumb != IntPtr.Zero && _engine.IsRegistered(thumb)) _engine.Unregister(thumb);
         if (!flight.IsDone) flight.End();
+        rec.FlightHost = null;
+        rec.FlightHostDemoted = false;
         if (!rec.Animating && rec.TransitionsSuppressed)
         {
             WindowDimmer.LiftTransitionsAsync(hwnd);
@@ -4433,17 +7408,20 @@ internal sealed class MotionOrchestrator : IDisposable
             return;
         }
         Log.Info($"landing 0x{rec.Hwnd:X}: rescue confirmed visible after {attempt} attempt(s) — raising");
-        var host = _watcher.Host;
-        try { host?.ClearFreeze(rec.Hwnd); } catch (ObjectDisposedException) { }
         var live = WindowHelpers.GetVisibleRect(rec.Hwnd);
         if (live.IsValid && live.IsOnScreen && rec.LandingSpec != null) rec.LandingSpec.PushedRect = live;
-        RaiseToFront(rec.Hwnd, rec.RaiseGen, "landing-rescue");
+        // Clear cover, drop the copy and END THE FLIGHT before raising/activating.
+        ClearFreezeAllHosts(rec.Hwnd);
         rec.LandingThumb = IntPtr.Zero;
         rec.LandingSpec = null;
         rec.LandingRelease = null;
         rec.Landing = false;
         if (thumb != IntPtr.Zero && _engine.IsRegistered(thumb)) _engine.Unregister(thumb);
         if (!flight.IsDone) flight.End();
+        RevealFrontAfterCover(rec, "landing-rescue");
+        rec.GhostPassive = false;
+        rec.FlightHost = null;
+        rec.FlightHostDemoted = false;
         if (rec.TransitionsSuppressed)
         {
             var gen = rec.Gen;
@@ -4494,12 +7472,14 @@ internal sealed class MotionOrchestrator : IDisposable
                   + "the window stays where the user put it");
         rec.LandingGen++;
         _engine.Unregister(thumb);
-        try { _watcher.Host?.ClearFreeze(rec.Hwnd); } catch (ObjectDisposedException) { }
+        ClearFreezeAllHosts(rec.Hwnd);
         rec.LandingThumb = IntPtr.Zero;
         rec.LandingSpec = null;
         rec.LandingRelease = null;
         rec.Landing = false;
         if (!flight.IsDone) flight.End();
+        rec.FlightHost = null;
+        rec.FlightHostDemoted = false;
         return true;
     }
 
@@ -4578,6 +7558,7 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         var hwnd = rec.Hwnd;
         var gen = rec.Gen;
+        var host = rec.FlightHost ?? _watcher.Host!;
         _watcher.Host!.BeginOnHost(() =>
         {
             if (rec.LandingGen != spec.LandingGen) return; // a newer click reversed the hand-over
@@ -4607,32 +7588,49 @@ internal sealed class MotionOrchestrator : IDisposable
                 LandingRescue(rec, thumb, flight, attempt, spec.LandingGen);
                 return;
             }
-            // The window stayed iconic for the whole flight (we owned the click). Turn it
-            // on NOW, while the copy stands on its exact rectangle, UNDER a frozen cover
-            // captured asynchronously (no whole-window BitBlt on the watcher thread).
+            // Iconic restore (we owned the click): freeze on THIS flight's host, then show
+            // the window NON-ACTIVATING under the frozen cover. The cover stays above the
+            // target (hot topmost layer for restore), and activation/raising happens only
+            // after ClearFreeze/Unregister/flight.End in WaitForFirstPaint.
             if (NativeMethods.IsIconic(hwnd))
             {
-                var host = _watcher.Host!;
                 var lg = spec.LandingGen;
-                host.FreezeAtAsync(hwnd, spec.PushedRect, froze =>
+                var tFreeze0 = Environment.TickCount64;
+                FreezeWithFallback(host, hwnd, spec.PushedRect, 0, (froze, how) =>
                 {
                     if (LandingSuperseded(rec, flight, gen, "frozen reveal")) return;
                     if (CancelLandingForMinimize(rec, thumb, flight, gen)) return;
                     if (!froze)
                     {
-                        FinishRestoreReveal(rec, thumb, spec, flight, gen, coverUntil);
+                        Log.Info($"landing 0x{hwnd:X}: freeze failed (attempt {attempt + 1}) — copy kept, retrying");
+                        if (attempt < 10 && rec.LandingGen == lg)
+                        {
+                            PostOnHost(30, () => LandRestoreVisual(rec, thumb, spec, flight, attempt + 1, coverUntil));
+                            return;
+                        }
+                        LandingRescue(rec, thumb, flight, 0, lg);
                         return;
                     }
+                    rec.LandingFreezeOk = true;
+                    rec.LandingFreezeHow = how;
+                    var freezeMs = Environment.TickCount64 - tFreeze0;
+                    rec.LandingFreezeMs = freezeMs;
                     PostOnHost(FrameWaitMs(), () =>
                     {
                         if (LandingSuperseded(rec, flight, gen, "frozen reveal")) return;
                         if (CancelLandingForMinimize(rec, thumb, flight, gen)) return;
                         _engine.Unregister(thumb);
-                        ShowGuardedAndRaise(hwnd, NativeMethods.SW_RESTORE, rec.RaiseGen);
+                        ShowUnderCover(rec, hwnd, NativeMethods.SW_RESTORE);
+                        // Raise + activate NOW, under the still-up cover: the cover is a
+                        // topmost click-through layer, so activation reorders nothing the
+                        // user can see, while keyboard focus arrives hundreds of ms
+                        // earlier than at the post-hold reveal ("看得到、点不进去").
+                        if (!rec.GhostPassive) RevealFrontAfterCover(rec, "restore-cover");
                         LiftTransitionsSoon(rec, gen, 160);
-                        WaitForFirstPaint(rec, thumb, spec, flight, gen, lg, host, Environment.TickCount64);
                         Log.Debug($"landing 0x{hwnd:X}: window restored under a frozen frame "
-                                  + $"({spec.PushedRect.W:F0}x{spec.PushedRect.H:F0})");
+                                  + $"({spec.PushedRect.W:F0}x{spec.PushedRect.H:F0}, freeze={how}, freezeMs={freezeMs}, "
+                                  + $"band={BandOf(rec)})");
+                        WaitForFirstPaint(rec, thumb, spec, flight, gen, lg, host, Environment.TickCount64);
                     });
                 });
                 return;
@@ -4646,7 +7644,10 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         var hwnd = rec.Hwnd;
         if (CancelLandingForMinimize(rec, thumb, flight, gen)) return;
-        ShowGuardedAndRaise(hwnd, NativeMethods.SW_RESTORE, rec.RaiseGen);
+        // Show ONLY (non-activating) under the cover, then raise + activate under it as
+        // well: the cover owns the pixels, focus does not have to wait for the hold.
+        ShowUnderCover(rec, hwnd, NativeMethods.SW_RESTORE);
+        if (!rec.GhostPassive) RevealFrontAfterCover(rec, "restore-cover");
         LiftTransitionsSoon(rec, gen, 160);
         var wait = (int)Math.Max(0, coverUntil - Environment.TickCount64);
         if (wait > 0) PostOnHost(wait, () =>
@@ -4686,7 +7687,7 @@ internal sealed class MotionOrchestrator : IDisposable
             {
                 if (NativeMethods.IsHungAppWindow(hwnd) && attempt < 20)
                 {
-                    ShowGuardedAndRaise(hwnd, NativeMethods.SW_RESTORE, rec.RaiseGen);
+                    ShowUnderCover(rec, hwnd, NativeMethods.SW_RESTORE);
                     PostOnHost(150, () =>
                     {
                         if (LandingSuperseded(rec, flight, gen, "reveal hung retry")) return;
@@ -4701,7 +7702,7 @@ internal sealed class MotionOrchestrator : IDisposable
             var iconic = NativeMethods.IsIconic(hwnd);
             Log.Debug($"reveal 0x{hwnd:X}: still off-screen after our own restore "
                       + $"(iconic={iconic} vis={NativeMethods.IsWindowVisible(hwnd)}) — retry {attempt + 1}");
-            ShowGuardedAndRaise(hwnd, iconic ? NativeMethods.SW_RESTORE : NativeMethods.SW_SHOW, rec.RaiseGen);
+            ShowUnderCover(rec, hwnd, iconic ? NativeMethods.SW_RESTORE : NativeMethods.SW_SHOW);
             PostOnHost(32, () =>
             {
                 if (LandingSuperseded(rec, flight, gen, "reveal retry")) return;
@@ -4716,20 +7717,37 @@ internal sealed class MotionOrchestrator : IDisposable
             return;
         }
 
-        var host = _watcher.Host!;
-        // The dim is still on the window: freeze the last copy frame BEFORE removing
-        // WS_EX_LAYERED (rebuilding the surface can show white/black for a composition),
-        // and hold until RestoreAsync COMPLETED + two composition periods.
+        var host = rec.FlightHost ?? _watcher.Host!;
+        // The dim is still on the window: freeze the last copy frame on THIS flight's
+        // host BEFORE removing WS_EX_LAYERED (rebuilding the surface can show white or
+        // black for a composition), check the freeze result, and hold until RestoreAsync
+        // COMPLETED + two composition periods. A failed freeze never proceeds to reveal.
         if (WindowDimmer.IsDimmed(hwnd))
         {
             if (attempt >= 12)
             {
-                Log.Info($"landing 0x{hwnd:X}: dim would not come off after {attempt} attempts — handing over to the rescue");
+                Log.Info($"landing 0x{hwnd:X}: dim/freeze would not come off after {attempt} attempts — handing over to the rescue");
                 LandingRescue(rec, thumb, flight, 0, spec.LandingGen);
                 return;
             }
-            host.FreezeAtAsync(hwnd, spec.PushedRect, _ =>
+            var tFreeze0 = Environment.TickCount64;
+            FreezeWithFallback(host, hwnd, spec.PushedRect, 0, (froze, how) =>
             {
+                if (LandingSuperseded(rec, flight, gen, "open freeze")) return;
+                if (!froze)
+                {
+                    Log.Info($"landing 0x{hwnd:X}: open freeze failed (attempt {attempt + 1}) — staying covered, retrying");
+                    PostOnHost(40, () =>
+                    {
+                        if (LandingSuperseded(rec, flight, gen, "open freeze retry")) return;
+                        RevealWhenStable(rec, thumb, spec, flight, attempt + 1);
+                    });
+                    return;
+                }
+                rec.LandingFreezeOk = true;
+                rec.LandingFreezeHow = how;
+                var freezeMs = Environment.TickCount64 - tFreeze0;
+                rec.LandingFreezeMs = freezeMs;
                 WindowDimmer.RestoreAsync(hwnd, ok => host.BeginOnHost(() =>
                 {
                     if (!ok)
@@ -4741,6 +7759,7 @@ internal sealed class MotionOrchestrator : IDisposable
                     spec.CoverUntilMs = Environment.TickCount64
                         + (long)Math.Clamp(AnimationEngine.CompositionPeriodMs * 2.0, 20, 60);
                     var wait = (int)Math.Max(0, spec.CoverUntilMs - Environment.TickCount64);
+                    Log.Debug($"landing 0x{hwnd:X}: dim handed back under freeze ({how}, freezeMs={freezeMs}, wait={wait}ms)");
                     PostOnHost(wait, () =>
                     {
                         if (LandingSuperseded(rec, flight, gen, "dim handed back")) return;
@@ -4801,8 +7820,18 @@ internal sealed class MotionOrchestrator : IDisposable
         DRect live, double delta, string source)
     {
         var hwnd = rec.Hwnd;
-        var host = _watcher.Host;
+        // A cover that stayed on the dedicated layer instead of being handed to the
+        // flight must not outlive the reveal — otherwise the real window sits under the
+        // old desktop photo until the 4s TTL.
+        if (_preCoverIntent is { } staleCover && ReferenceEquals(rec.BoundLaunch, staleCover))
+            AbandonPreCover(staleCover, "landed");
+        var host = rec.FlightHost ?? _watcher.Host;
+        var hadGhost = host != null && host.HasGhost(hwnd);
         var hadFreeze = host != null && host.HasFreeze(hwnd);
+        // Full-screen LaunchGhost cover: remove it as-is (never scaled into the target
+        // rect like the target-rect landing freeze). The copy is already aligned on the
+        // target; the screen switches from pre-press desktop to live target in one beat.
+        if (hadGhost) host!.ClearGhost(hwnd);
         if (hadFreeze)
         {
             host!.AlignFreeze(hwnd, live.IsValid && live.IsOnScreen ? live : spec.PushedRect);
@@ -4818,10 +7847,19 @@ internal sealed class MotionOrchestrator : IDisposable
         _engine.Unregister(thumb);
         if (!flight.IsDone) flight.End();
         Interlocked.Increment(ref _openLanded);
-        Log.Info($"landing 0x{hwnd:X}: revealed ({source}, delta={delta:F1}px, freeze={hadFreeze})");
-        // Activation comes AFTER landing=false, ClearFreeze and flight.End — the cover
-        // is gone and the hand-over owns nothing any more.
+        var total = Environment.TickCount64 - rec.LandingStartMs;
+        var fgBefore = NativeMethods.GetForegroundWindow();
+        Log.Info($"landing 0x{hwnd:X}: revealed ({source}, delta={delta:F1}px, "
+                 + $"freeze={(hadGhost ? "ghost-snapshot" : hadFreeze ? rec.LandingFreezeHow : "none")} freezeMs={rec.LandingFreezeMs} dim=off band={BandOf(rec)} "
+                 + $"total={total}ms targetFg=0x{fgBefore:X})");
+        // Activation comes AFTER landing=false, ClearFreeze, Unregister and flight.End —
+        // the cover is gone and the hand-over owns nothing any more.
+        rec.LastPresentedAtMs = Environment.TickCount64;
         RevealFrontAfterCover(rec, "open-landing");
+        rec.GhostPassive = false;
+        DropIconLead(rec);
+        rec.FlightHost = null;
+        rec.FlightHostDemoted = false;
         PublishRoutes();
     }
 
@@ -4829,19 +7867,57 @@ internal sealed class MotionOrchestrator : IDisposable
     {
         var hwnd = rec.Hwnd;
         if (!NativeMethods.IsWindow(hwnd)) return;
+        var groupPeers = rec.GroupPeers;
+        rec.GroupPeers = null;
+        if (rec.GhostPassive)
+        {
+            // Visual-only ghost over an existing window: the OS owns the foreground and
+            // z-order. Never raise or activate it here (that was stealing focus / moving
+            // a window the user had merely activated through its shortcut).
+            Log.Info($"claim 0x{hwnd:X} source={source} reason=passive-ghost — focus/z-order untouched");
+            return;
+        }
         var claim = EvaluateClaim(rec);
+        if (claim == Claim.Background)
+        {
+            // Not a user gesture (auto popup / no launch evidence): never force its
+            // z-order or focus — the app keeps its own placement and the flight stayed
+            // on the quiet layer so the user's current window was never covered.
+            LogClaim(rec, claim, source);
+            return;
+        }
         if (!ClaimEvaluator.MayRaise(claim))
         {
             LogClaim(rec, claim, source);
-            if (claim != Claim.AlreadyForeground) QuietPlaceBelowForeground(hwnd, claim);
+            QuietPlaceBelowForeground(hwnd, claim);
             return;
         }
+        // Grouped taskbar button: bring the rest of the app's windows forward together
+        // with the chosen most-recently-used member, which is placed on top last.
+        BringGroupPeers(groupPeers, hwnd);
         NativeMethods.SetWindowPos(hwnd, TargetTopMost(hwnd), 0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
         if (claim == Claim.Claimed && NativeMethods.GetForegroundWindow() != hwnd)
         {
             LogClaim(rec, claim, source);
             TryActivate(hwnd, rec.RaiseGen, source);
+        }
+    }
+
+    /// <summary>Brings the other windows of a grouped button to the front without
+    /// stealing focus; iconic members are shown again first. The caller then raises the
+    /// chosen member on top of them and activates it.</summary>
+    private static void BringGroupPeers(IntPtr[]? peers, IntPtr target)
+    {
+        if (peers == null || peers.Length == 0) return;
+        foreach (var p in peers)
+        {
+            if (p == IntPtr.Zero || p == target || !NativeMethods.IsWindow(p)) continue;
+            // Never resurrect minimized or hidden members: bringing them forward with no
+            // animation looked like a random pile of windows popping up.
+            if (NativeMethods.IsIconic(p) || !NativeMethods.IsWindowVisible(p)) continue;
+            NativeMethods.SetWindowPos(p, TargetTopMost(p), 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
         }
     }
 
@@ -4857,6 +7933,9 @@ internal sealed class MotionOrchestrator : IDisposable
     /// foreground — a rescue races whatever the user moved on to, and stealing their
     /// keyboard is a second bug on top of the first.
     /// </summary>
+    private static bool HostAboveForeground(OverlayHost host, IntPtr fg)
+        => OverlayHost.HostAboveForeground(host, fg);
+
     private static bool IsTopmost(IntPtr hwnd)
         => hwnd != IntPtr.Zero
            && (NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOPMOST) != 0;
@@ -4864,21 +7943,54 @@ internal sealed class MotionOrchestrator : IDisposable
     private static IntPtr TargetTopMost(IntPtr hwnd)
         => IsTopmost(hwnd) ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_TOP;
 
-    private static bool IsOtherAppWindow(IntPtr hwnd)
+    /// <summary>
+    /// Is <paramref name="hwnd"/> a different ordinary application window than the
+    /// target? Same-process dialogs/popups (a modal update prompt belonging to the app
+    /// being restored), its owned windows, and Explorer/shell helper windows are NOT
+    /// "another app": treating them as one pushed the target behind and quieted it while
+    /// the user was still looking at the same application.
+    /// </summary>
+    private static bool IsOtherAppWindow(IntPtr hwnd, IntPtr target)
     {
         if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return false;
         NativeMethods.GetWindowThreadProcessId(hwnd, out var pid);
         if (pid == (uint)Environment.ProcessId) return false;
+        var ownedByTarget = false;
+        if (target != IntPtr.Zero && NativeMethods.IsWindow(target))
+        {
+            NativeMethods.GetWindowThreadProcessId(target, out var targetPid);
+            // A sibling window of the SAME PROCESS is part of the same launch (a splash
+            // screen, a helper or the main window arriving right after the other), not
+            // "another app the user switched to". Same-PID top-level windows are
+            // treated as one launch here; the reflow's claim check still handles the
+            // genuine move to another app.
+            if (pid != 0 && pid == targetPid) return false;
+            var owner = NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER);
+            for (var i = 0; i < 8 && owner != IntPtr.Zero; i++)
+            {
+                if (owner == target) { ownedByTarget = true; break; }
+                owner = NativeMethods.GetWindow(owner, NativeMethods.GW_OWNER);
+            }
+        }
         var cls = WindowHelpers.GetClassName(hwnd);
         if (cls.Length == 0) return false;
-        if (WindowFilter.IsIgnoredClass(hwnd)) return false;
-        if (cls is "Progman" or "WorkerW" or "SHELLDLL_DefView" or "SysListView32") return false;
-        return true;
+        var shellOrHelper = WindowFilter.IsIgnoredClass(hwnd) || WindowFilter.IsExplorerHelper(hwnd)
+                            || !WindowFilter.LooksLikeAppWindow(hwnd)
+                            || cls is "Progman" or "WorkerW" or "SHELLDLL_DefView" or "SysListView32";
+        return LaunchRules.IsOtherAppWindow(ownedByTarget, shellOrHelper);
     }
 
     private Claim EvaluateClaim(WindowRecord rec)
     {
         var fg = NativeMethods.GetForegroundWindow();
+        if (rec.GhostPassive)
+        {
+            // Passive ghost: the OS already activated/restored this existing window. The
+            // flight is visual only, so it stays "claimed" while the target is front and
+            // becomes MovedOn only when a genuine OTHER APP window took the foreground.
+            if (fg == rec.Hwnd) return Claim.AlreadyForeground;
+            return fg != IntPtr.Zero && IsOtherAppWindow(fg, rec.Hwnd) ? Claim.MovedOn : Claim.Claimed;
+        }
         var latestGesture = GestureSeq;
         var latestPressSeq = Volatile.Read(ref _pressSeq);
         var latestPressTarget = Volatile.Read(ref _pressTarget);
@@ -4896,37 +8008,47 @@ internal sealed class MotionOrchestrator : IDisposable
                  && Math.Abs(pressTick - rec.ClaimAnchorTick) <= (long)NativeMethods.GetDoubleClickTime())
             onTarget = true;
 
-        var other = fg != rec.Hwnd && IsOtherAppWindow(fg);
+        var other = fg != rec.Hwnd && IsOtherAppWindow(fg, rec.Hwnd);
         return ClaimEvaluator.Evaluate(rec.Hwnd, fg, rec.ClaimFgAtStart, rec.ClaimStartedByUser,
             rec.ClaimGestureAtStart, latestGesture, onTarget, other);
     }
 
     private void LogClaim(WindowRecord rec, Claim claim, string source)
     {
+        if (claim == Claim.MovedOn) Interlocked.Increment(ref _movedOnClaims);
         var fg = NativeMethods.GetForegroundWindow();
+        var px = Volatile.Read(ref _lastPressX);
+        var py = Volatile.Read(ref _lastPressY);
+        var pressAge = Environment.TickCount64 - Volatile.Read(ref _lastPressMs);
+        var latestTarget = Volatile.Read(ref _pressTarget);
+        var onTarget = latestTarget == rec.Hwnd
+            || (rec.ClaimAnchorRect.IsValid && rec.ClaimAnchorRect.Contains(new DPoint(px, py), 2))
+            || (rec.ClaimAnchorPoint != default
+                && Math.Abs(rec.ClaimAnchorPoint.X - px) <= 4
+                && Math.Abs(rec.ClaimAnchorPoint.Y - py) <= 4);
         Log.Info($"claim 0x{rec.Hwnd:X} source={source} reason={ClaimEvaluator.Reason(claim)} "
                  + $"currentFg=0x{fg:X} fgAtStart=0x{rec.ClaimFgAtStart:X} "
                  + $"gestureAtStart={rec.ClaimGestureAtStart} latestGesture={GestureSeq} "
-                 + $"latestPressTarget=0x{Volatile.Read(ref _pressTarget):X} "
-                 + $"startedByUser={rec.ClaimStartedByUser} "
+                 + $"latestPress=({px},{py})@age{pressAge}ms latestPressTarget=0x{latestTarget:X} "
+                 + $"onTarget={onTarget} launch={rec.LaunchKind} launchSeq={rec.LaunchPressSeq} "
+                 + $"startedByUser={rec.ClaimStartedByUser} band={BandOf(rec)} "
                  + $"elapsed={Math.Max(0, Environment.TickCount64 - rec.ClaimStartMs)}ms");
     }
 
-    /// <summary>Put the window directly under the current foreground without activating
-    /// it. Guarded against inserting a normal-band window into the topmost band.</summary>
+    /// <summary>Brings the window to the top of its band WITHOUT activating it. A
+    /// MovedOn claim (the user clicked elsewhere before the flight landed) only means
+    /// "do not steal focus" — it must never bury the window: inserting below the
+    /// foreground put a desktop-opened window BEHIND the desktop root window (the
+    /// foreground was the desktop) and put a rapid A→B taskbar pair's first window below
+    /// the third window. HWND_TOP keeps it above normal windows of its band while
+    /// leaving every topmost window alone; focus is untouched.</summary>
     private void QuietPlaceBelowForeground(IntPtr hwnd, Claim claim)
     {
+        if (!NativeMethods.IsWindow(hwnd)) return;
         var fg = NativeMethods.GetForegroundWindow();
-        if (fg == IntPtr.Zero || fg == hwnd) return;
-        Log.Info($"raise 0x{hwnd:X}: quiet ({ClaimEvaluator.Reason(claim)}) below fg 0x{fg:X}");
-        if (IsTopmost(fg) && !IsTopmost(hwnd))
-        {
-            // HWND_TOP = top of the normal band, still BELOW every topmost window.
-            NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_TOP, 0, 0, 0, 0,
-                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-            return;
-        }
-        NativeMethods.SetWindowPos(hwnd, fg, 0, 0, 0, 0,
+        if (fg == hwnd) return;
+        Log.Info($"raise 0x{hwnd:X}: quiet ({ClaimEvaluator.Reason(claim)}) top, no activate fg=0x{fg:X}");
+        NativeMethods.SetWindowPos(hwnd, TargetTopMost(hwnd), 0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
     }
 
@@ -5006,6 +8128,17 @@ internal sealed class MotionOrchestrator : IDisposable
         try
         {
             setFg = NativeMethods.SetForegroundWindow(hwnd);
+            if (!setFg || NativeMethods.GetForegroundWindow() != hwnd)
+            {
+                // Inside the attach block the input queues are shared, so SetFocus /
+                // SetActiveWindow reach the target thread's window. UWP frames and some
+                // sandboxed apps refuse SetForegroundWindow (returns false) yet still
+                // take focus from this pair — without it they stayed behind until the
+                // SwitchToThisWindow fallback (or never).
+                NativeMethods.SetFocus(hwnd);
+                NativeMethods.SetActiveWindow(hwnd);
+                if (!setFg) setFg = NativeMethods.GetForegroundWindow() == hwnd;
+            }
         }
         finally
         {
@@ -5023,8 +8156,11 @@ internal sealed class MotionOrchestrator : IDisposable
         {
             if (!NativeMethods.IsWindow(hwnd)) return;
             if (token != 0 && _records.TryGetValue(hwnd, out var r) && r.RaiseGen != token) return;
+            // The user moving on (MovedOn) does not cancel a focus request that was
+            // already issued and verified once: only a real Background claim (a window
+            // nobody launched) must not be pushed forward.
             if (_records.TryGetValue(hwnd, out var rec2)
-                && !ClaimEvaluator.MayActivate(EvaluateClaim(rec2))) return;
+                && EvaluateClaim(rec2) == Claim.Background) return;
             if (NativeMethods.GetForegroundWindow() == hwnd) return;
             NativeMethods.SwitchToThisWindow(hwnd, true);
             var fgFallback = NativeMethods.GetForegroundWindow();
@@ -5213,7 +8349,7 @@ internal sealed class MotionOrchestrator : IDisposable
     private readonly ConcurrentDictionary<IntPtr, long> _repostMs = new();
     private long _lastStrandedSweepMs;
 
-    private bool RepostThrottled(IntPtr hwnd)
+    private bool AllowRepost(IntPtr hwnd)
     {
         var now = Environment.TickCount64;
         if (_repostMs.TryGetValue(hwnd, out var last))
@@ -5225,9 +8361,6 @@ internal sealed class MotionOrchestrator : IDisposable
         _repostMs[hwnd] = now;
         return true;
     }
-
-    private bool TryRegisterThumbnail(IntPtr hwnd, out IntPtr thumb)
-        => TryRegisterThumbnailOn(_watcher.Host!, hwnd, out thumb);
 
     private bool TryRegisterThumbnailOn(OverlayHost host, IntPtr hwnd, out IntPtr thumb)
     {
@@ -5247,6 +8380,7 @@ internal sealed class MotionOrchestrator : IDisposable
     /// off on a centered taskbar. A window the user focused is a window they may
     /// minimize; one walk per 10s per window is the entire cost.</summary>
     private readonly ConcurrentDictionary<IntPtr, long> _uiaWarmedMs = new();
+    private readonly ConcurrentDictionary<IntPtr, long> _minimizeWarmMs = new();
 
     private void WarmTaskbarAnchor(IntPtr hwnd)
     {
@@ -5304,9 +8438,7 @@ internal sealed class MotionOrchestrator : IDisposable
     /// One table, rebuilt on a background thread, is the only source of truth the click
     /// hook consults, so a gesture can never miss for want of an anchor.
     /// </summary>
-    private long _snapshotKickMs;
-    /// <summary>A refresh was requested inside the throttle window and still needs a
-    /// settle pass (see KickTaskbarSnapshot).</summary>
+    /// <summary>Dirty flag read by the single snapshot worker (see KickTaskbarSnapshot).</summary>
     private int _snapshotDirty;
 
     private void ApplyTaskbarSnapshot(TaskbarLocator.Button[] snap)
@@ -5319,81 +8451,119 @@ internal sealed class MotionOrchestrator : IDisposable
         _watcher.Host?.BeginOnHost(PublishRoutes);
     }
 
-    /// <summary>
-    /// Windows 11 re-centres the taskbar on every window open/close. Kick = one pass
-    /// IMMEDIATELY (no fixed 180ms delay) plus one settle pass ~300ms later; a busy UIA
-    /// worker (-1) is retried after 25ms instead of dropping a whole 300ms cycle.
-    /// Callers only kick for layout-relevant windows.
-    /// </summary>
+    private readonly AutoResetEvent _snapshotWake = new(false);
+
+    /// <summary>Event-driven snapshot request: sets the dirty flag and wakes the single
+    /// snapshot worker. No per-event Task.Run, no fixed two-pass storm; if another dirty
+    /// event arrives while a pass is running, the worker runs one more pass when it ends.</summary>
     private void KickTaskbarSnapshot()
     {
         Interlocked.Exchange(ref _snapshotDirty, 1);
-        var now = Environment.TickCount64;
-        if (now - _snapshotKickMs < 200) return;
-        _snapshotKickMs = now;
-        _ = Task.Run(async () =>
+        try { _snapshotWake.Set(); } catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Single snapshot pump: immediate pass on every dirty kick plus a 5s idle
+    /// refresh. Events already kick a pass whenever the taskbar layout changes; the idle
+    /// tick is only a safety net and is skipped entirely when a cheap fingerprint
+    /// (taskbar rectangles, foreground window, top-level window count) has not changed,
+    /// so the UIA worker no longer spends a large share of the session walking Explorer.</summary>
+    private const int SnapshotIdleMs = 5000;
+
+    private static long TaskbarFingerprint()
+    {
+        var hash = 1469598103934665603L;
+        void Mix(long v)
         {
-            try
+            hash ^= v;
+            hash *= 1099511628211L;
+        }
+        Mix(NativeMethods.GetForegroundWindow().ToInt64());
+        var topCount = 0;
+        _ = NativeMethods.EnumWindows((h, _) =>
+        {
+            if (!NativeMethods.IsWindowVisible(h)) return true;
+            var cls = WindowHelpers.GetClassName(h);
+            if (cls is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
             {
-                for (var pass = 0; pass < 2 && !_shuttingDown; pass++)
+                if (NativeMethods.GetWindowRect(h, out var r))
                 {
-                    if (pass == 1) await Task.Delay(300).ConfigureAwait(false);
-                    else Interlocked.Exchange(ref _snapshotDirty, 0);
-                    var paired = TaskbarLocator.RefreshSnapshot();
-                    if (paired < 0)
-                    {
-                        await Task.Delay(25).ConfigureAwait(false);
-                        if (_shuttingDown) return;
-                        paired = TaskbarLocator.RefreshSnapshot();
-                    }
-                    if (paired >= 0) ApplyTaskbarSnapshot(TaskbarLocator.Snapshot());
-                    if (pass == 1) break;
+                    Mix(h.ToInt64());
+                    Mix(((long)r.Left << 32) ^ (uint)r.Top);
+                    Mix(((long)r.Right << 32) ^ (uint)r.Bottom);
                 }
+                return true;
             }
-            catch { /* a taskbar walk may fail; the periodic loop retries */ }
-            finally
-            {
-                Interlocked.Exchange(ref _snapshotDirty, 0);
-            }
-        });
+            if (NativeMethods.GetWindow(h, NativeMethods.GW_OWNER) == IntPtr.Zero
+                && cls is not ("Progman" or "WorkerW" or "SHELLDLL_DefView" or "SysListView32"
+                               or "Windows.UI.Core.CoreWindow"))
+                topCount++;
+            return true;
+        }, IntPtr.Zero);
+        Mix(topCount);
+        return hash;
     }
 
     private void StartTaskbarSnapshotLoop()
     {
-        _ = Task.Run(async () =>
+        TaskbarLocator.RefreshDesktopCacheAsync();
+        _ = Task.Run(() =>
         {
-            await Task.Yield();
+            var nextIdle = Environment.TickCount64 + SnapshotIdleMs;
+            long lastFp = 0;
             while (!_shuttingDown)
             {
-                var started = Environment.TickCount64;
-                try
+                var wait = (int)Math.Clamp(nextIdle - Environment.TickCount64, 10, SnapshotIdleMs);
+                bool signaled;
+                try { signaled = _snapshotWake.WaitOne(wait); }
+                catch { return; }
+                if (_shuttingDown) return;
+                var now = Environment.TickCount64;
+                var kicked = Volatile.Read(ref _snapshotDirty) != 0;
+                if (!signaled && !kicked && now < nextIdle) continue;
+                if (!signaled && !kicked && now >= nextIdle)
                 {
-                    var paired = TaskbarLocator.RefreshSnapshot();
-                    if (paired < 0)
+                    var fp = TaskbarFingerprint();
+                    if (fp == lastFp)
                     {
-                        // UIA worker busy for another caller: retry quickly instead of
-                        // leaving a full 300ms hole in routing freshness.
-                        await Task.Delay(25).ConfigureAwait(false);
-                        paired = TaskbarLocator.RefreshSnapshot();
-                    }
-                    if (paired >= 0)
-                    {
-                        var snap = TaskbarLocator.Snapshot();
-                        ApplyTaskbarSnapshot(snap);
-                        if (Log.Verbose)
-                            Log.Debug($"taskbar snapshot: {snap.Length} button(s), {paired} paired, uia={Uia.LastPassMs}ms");
+                        nextIdle = now + SnapshotIdleMs;
+                        continue;
                     }
                 }
-                catch (Exception ex) { Log.Debug($"taskbar snapshot loop: {ex.Message}"); }
-                var elapsed = Environment.TickCount64 - started;
-                var delay = (int)Math.Clamp(250 - elapsed, 40, 250);
-                try { await Task.Delay(delay).ConfigureAwait(false); } catch { return; }
+                for (var pass = 0; pass < 3 && !_shuttingDown; pass++)
+                {
+                    Interlocked.Exchange(ref _snapshotDirty, 0);
+                    try
+                    {
+                        var paired = TaskbarLocator.RefreshSnapshot();
+                        if (paired < 0)
+                        {
+                            Thread.Sleep(25);
+                            if (_shuttingDown) return;
+                            paired = TaskbarLocator.RefreshSnapshot();
+                        }
+                        if (paired >= 0)
+                        {
+                            var snap = TaskbarLocator.Snapshot();
+                            ApplyTaskbarSnapshot(snap);
+                            if (Log.Verbose)
+                                Log.Debug($"taskbar snapshot: {snap.Length} button(s), {paired} paired, uia={Uia.LastPassMs}ms");
+                        }
+                    }
+                    catch (Exception ex) { Log.Debug($"taskbar snapshot loop: {ex.Message}"); }
+                    if (Volatile.Read(ref _snapshotDirty) == 0) break;
+                }
+                if (TaskbarLocator.DesktopCacheRefreshDue) TaskbarLocator.RefreshDesktopCacheAsync();
+                lastFp = TaskbarFingerprint();
+                nextIdle = Environment.TickCount64 + SnapshotIdleMs;
             }
         });
     }
 
     private void RunWatchdog()
     {
+        // LaunchGhost shots are full-screen bitmaps (~20MB each); keep at most the last
+        // two and never past their useful life, even if the launch never produced a window.
+        PruneLaunchSnapshots();
         // housekeeping FIRST, regardless of the enabled flag: the deferred transition
         // lifts and dead-ledger cleanup must keep running while disabled too — a window
         // recovered from disk or restored during a disable would otherwise carry
@@ -5442,7 +8612,7 @@ internal sealed class MotionOrchestrator : IDisposable
             if (WindowDimmer.IsHideInProgress(hwnd)) continue; // a write owns the window
             if (!WindowDimmer.IsDimmed(hwnd)) continue; // mid-dwell: Finalize owns it
             if (now - WindowDimmer.DimmedAt(hwnd) <= WatchdogDimLeakMs) continue;
-            if (!RepostThrottled(hwnd)) continue;
+            if (!AllowRepost(hwnd)) continue;
             Log.Debug($"watchdog restore unrecorded dim 0x{hwnd:X} "
                       + $"(dimmed {now - WindowDimmer.DimmedAt(hwnd)}ms ago)");
             if (CrossProc.IsStalledFor(hwnd)) WindowDimmer.RescueRestore(hwnd);
@@ -5475,7 +8645,7 @@ internal sealed class MotionOrchestrator : IDisposable
                 {
                     if (WindowDimmer.IsDimmed(hwnd))
                     {
-                        if (RepostThrottled(hwnd))
+                        if (AllowRepost(hwnd))
                         {
                             Log.Debug($"watchdog 0x{hwnd:X}: stuck animation — restore posted, verdict next tick");
                             WindowDimmer.RestoreAsync(hwnd);
@@ -5491,7 +8661,7 @@ internal sealed class MotionOrchestrator : IDisposable
                 var outcome = WindowDimmer.ForceRestoreAndVerify(hwnd);
                 if (outcome != WindowDimmer.RestoreOutcome.Restored)
                 {
-                    if (RepostThrottled(hwnd))
+                    if (AllowRepost(hwnd))
                         Log.Error($"watchdog 0x{hwnd:X}: stuck animation, restore {outcome} — copy kept, retrying");
                     continue;
                 }
@@ -5526,7 +8696,7 @@ internal sealed class MotionOrchestrator : IDisposable
             // forever, and a write that was accepted by the owner thread but never
             // pumped can leave it dark with nobody watching. The lane-stall observer
             // is the only signal — rescue goes around the wedged lane entirely.
-            if (rec.DimPending > 0 && CrossProc.IsStalledFor(hwnd) && RepostThrottled(hwnd))
+            if (rec.DimPending > 0 && CrossProc.IsStalledFor(hwnd) && AllowRepost(hwnd))
             {
                 Log.Debug($"watchdog rescue 0x{hwnd:X} {rec.Tag}: dim write stalled on its lane");
                 WindowDimmer.RescueRestore(hwnd);
@@ -5542,7 +8712,7 @@ internal sealed class MotionOrchestrator : IDisposable
             // restore transition underneath a copy that is still covering the window.
             // Landing is the evidence that somebody is still responsible for the lift.
             if (rec.TransitionsSuppressed && !rec.Animating && !rec.Landing && rec.DimPending == 0
-                && !WindowDimmer.IsDimmed(hwnd) && RepostThrottled(hwnd)
+                && !WindowDimmer.IsDimmed(hwnd) && AllowRepost(hwnd)
                 && now >= rec.TransitionLiftDueMs)   // a landing owns it until its own deadline
             {
                 WindowDimmer.LiftTransitionsAsync(hwnd);
@@ -5586,7 +8756,7 @@ internal sealed class MotionOrchestrator : IDisposable
                 && WindowDimmer.IsDimmed(hwnd)
                 && dimAge > holdLimit)
             {
-                if (!RepostThrottled(hwnd)) continue;
+                if (!AllowRepost(hwnd)) continue;
                 Log.Debug($"watchdog restore dim 0x{hwnd:X} {rec.Tag} "
                           + $"(dimmed {dimAge}ms ago, onScreen={onScreen})");
                 // a restore posted to a wedged lane never runs — go around it
@@ -5597,7 +8767,11 @@ internal sealed class MotionOrchestrator : IDisposable
 
         foreach (var (hwnd, rec) in _records)
         {
-            if (!NativeMethods.IsWindow(hwnd)) _records.TryRemove(hwnd, out _);
+            if (!NativeMethods.IsWindow(hwnd))
+            {
+                _records.TryRemove(hwnd, out _);
+                CrossProc.Forget(hwnd);
+            }
         }
         PublishRoutes();
 
@@ -5609,6 +8783,9 @@ internal sealed class MotionOrchestrator : IDisposable
         foreach (var (hwnd, t) in _uiaWarmedMs)
             if (now - t > 60_000 && !NativeMethods.IsWindow(hwnd))
                 _uiaWarmedMs.TryRemove(hwnd, out _);
+        foreach (var (hwnd, t) in _minimizeWarmMs)
+            if (now - t > 60_000 && !NativeMethods.IsWindow(hwnd))
+                _minimizeWarmMs.TryRemove(hwnd, out _);
     }
 
     // ---------------------------------------------------- native animation toggle
@@ -5621,8 +8798,14 @@ internal sealed class MotionOrchestrator : IDisposable
     /// </summary>
     private string BuildSummary(string reasons)
         => $"open summary: animated={_openAnimated} open-landed={_openLanded} open-cancelled={_openCancelled} "
+           + $"open-skipped-stale={_openSkippedStale} consume-lost={_consumeLost} "
+           + $"ghost-started={_ghostsStarted} ghost-skipped={_ghostSkipped} ghost-late={_ghostLate} "
+           + $"precover-installed={_preCoversInstalled} precover-abandoned={_preCoversAbandoned} "
            + $"native-no-pre-dim={_nativeNoPreDim} native-pending-dim={_nativePendingDim} "
            + $"late-dim-after-show={_nativeLateDim} iconic-native={_iconicNative} "
+           + $"activate-anim={_activateAnimated} create-visible-native={_nativeCreateVisible} created-iconic-ignored={_createdIconicIgnored} "
+           + $"release-dropped={_releasedDropped} movedOn-claims={_movedOnClaims} "
+           + $"freeze-fail={_freezeFailures} "
            + $"transitions-lifted-by-watchdog={_transitionsLiftedByWatchdog} "
            + $"landing-rescue-stuck={_landingRescueStuck} "
            + $"native-dim-undone-visible={WindowDimmer.VisibleUndone} "
@@ -5630,32 +8813,46 @@ internal sealed class MotionOrchestrator : IDisposable
            + $"rearm-count={_watcher.Clicks.RearmCount} stale-routing-native={_staleRoutingNative} "
            + $"reasons[{reasons}]";
 
-    /// <summary>Writes a plain-text diagnostic summary (summary fields + recent log path)
-    /// so field evidence does not require waiting for a clean exit.</summary>
-    public string ExportDiagnostics()
+    /// <summary>Writes a plain-text diagnostic summary (version, effective settings,
+    /// summary fields, recent log path). Returns null when the file could not be written —
+    /// the tray then reports the failure instead of claiming success.</summary>
+    public string? ExportDiagnostics()
     {
-        var reasons = _nativeSkipByReason.Count == 0
-            ? "none"
-            : string.Join(", ", _nativeSkipByReason
-                .OrderByDescending(kv => kv.Value)
-                .ThenBy(kv => kv.Key, StringComparer.Ordinal)
-                .Select(kv => $"{kv.Key}={kv.Value}"));
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinMotion");
-        var path = Path.Combine(dir, "diagnostics.txt");
-        var text = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}{Environment.NewLine}"
-                   + $"{BuildSummary(reasons)}{Environment.NewLine}"
-                   + $"watcher-faulted={_watcher.IsFaulted} hooks={_watcher.HooksInstalled}/4 clickHook={_watcher.ClickHookReady} "
-                   + $"uia-last-pass={Uia.LastPassMs}ms uia-passes={Uia.TotalPasses}{Environment.NewLine}"
-                   + $"log={Log.FilePath}{Environment.NewLine}";
         try
         {
+            var reasons = _nativeSkipByReason.Count == 0
+                ? "none"
+                : string.Join(", ", _nativeSkipByReason
+                    .OrderByDescending(kv => kv.Value)
+                    .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                    .Select(kv => $"{kv.Key}={kv.Value}"));
+            var s = _settings;
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinMotion");
+            var path = Path.Combine(dir, "diagnostics.txt");
+            var nl = Environment.NewLine;
+            var text = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}{nl}"
+                       + $"{BuildSummary(reasons)}{nl}"
+                       + $"app version={AppInfo.Version} commit={AppInfo.Commit} dirty={AppInfo.Dirty}{nl}"
+                       + $"settings enabled={s.Enabled} openDurationMs={s.OpenDurationMs} openCurve={s.OpenCurve} "
+                       + $"overshoot={s.Overshoot:F2} startOpacity={s.StartOpacity:F2} "
+                       + $"minMode={(s.MinimizeRestoreMode == AppSettings.ModeWinmotion ? "winmotion" : "official")} "
+                       + $"minDurationMs={s.MinimizeDurationMs} cardEnabled={s.CardEnabled} "
+                       + $"unknownOriginFallback={s.UnknownOriginFallback}{nl}"
+                       + $"watcher-faulted={_watcher.IsFaulted} hooks={_watcher.HooksInstalled}/4 "
+                       + $"clickHook={_watcher.ClickHookReady} "
+                       + $"uia-last-pass={Uia.LastPassMs}ms uia-passes={Uia.TotalPasses}{nl}"
+                       + $"log={Log.FilePath}{nl}";
             Directory.CreateDirectory(dir);
             AtomicFile.WriteAllText(path, text);
+            Log.Info($"diagnostics exported to {path}");
+            return path;
         }
-        catch (Exception ex) { Log.Debug($"export diagnostics failed: {ex.Message}"); }
-        Log.Info($"diagnostics exported to {path}");
-        return path;
+        catch (Exception ex)
+        {
+            Log.Error($"export diagnostics failed: {ex.Message}");
+            return null;
+        }
     }
 
     private void RestoreNativeMinimizeAnimation() => NativeAnimation.Restore();
@@ -5692,7 +8889,11 @@ internal sealed class MotionOrchestrator : IDisposable
     /// every flight, clear covers and lift suppression — no leaked landing state.</summary>
     private void CleanupAllFlights(string reason)
     {
+        _trayPreviewGen++;
+        RestoreTaskbarPreviewPopups(false);
         _parkWanted = IntPtr.Zero;
+        if (_preCoverIntent != null) AbandonPreCover(_preCoverIntent, "cleanup-" + reason);
+        foreach (var it in Volatile.Read(ref _launchRing)) it?.DropSnapshot();
         try { UnparkCopy(); } catch { /* host may be gone at exit */ }
         foreach (var rec in _records.Values)
         {
@@ -5709,12 +8910,16 @@ internal sealed class MotionOrchestrator : IDisposable
                 try { lr?.Invoke(); } catch { /* release is idempotent */ }
             }
             AbortPrimedCopy(rec);
+            DropIconLead(rec);
+            rec.FlightHost = null;
+            rec.FlightHostDemoted = false;
             if (rec.Animating)
             {
                 _engine.Cancel(rec.AnimId);
                 rec.Animating = false;
                 rec.FlightKind = FlightNone;
                 rec.OpenSpec = null;
+                ClearFreezeAllHosts(rec.Hwnd);
             }
             if (rec.TransitionsSuppressed)
             {
@@ -5729,13 +8934,11 @@ internal sealed class MotionOrchestrator : IDisposable
         }
         _engine.CancelAll();
         // any flight whose completion was lost is cleared here; ParkIdle is idempotent
-        Interlocked.Exchange(ref _flights, 0);
-        try
+        lock (_hostGate) _hostFlights.Clear();
+        foreach (var h in AllHosts())
         {
-            _watcher.Host?.ClearAllFreezes();
-            _watcher.ParkHost?.ClearAllFreezes();
+            try { h.ClearAllFreezes(); } catch (ObjectDisposedException) { }
         }
-        catch (ObjectDisposedException) { }
         Log.Info($"flights cleaned ({reason})");
     }
 
@@ -5773,8 +8976,11 @@ internal sealed class MotionOrchestrator : IDisposable
         _engine.Dispose();
 
         // 2b. the same unified landing/flight cleanup the disable path uses: landing
-        // copies and releases must not leak at exit either.
+        // copies and releases must not leak at exit either. Also put back any Explorer
+        // hover preview we hid for an in-flight taskbar click.
         CleanupAllFlights("exit");
+        _trayPreviewGen++;
+        RestoreTaskbarPreviewPopups(false);
 
         // 3. hand every window back, styles AND transition suppressions — posted to
         //    the sender lanes: a hung target app must not be able to stall our exit.

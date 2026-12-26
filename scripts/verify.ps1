@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     One command that answers "is this build actually good?" — build, selftest, live smoke.
@@ -17,18 +17,27 @@
 
 .PARAMETER KeepRunning
     Leave the instance running after the smoke test instead of quitting it.
+
+.PARAMETER QuitRunning
+    Ask an already-running WinMotion instance to exit (single-instance lock) so the
+    smoke run is ours. Without it the script refuses to touch a running instance —
+    it never kills by name and never replaces a binary that is in use.
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
-    [switch]$KeepRunning
+    [switch]$KeepRunning,
+    [switch]$QuitRunning
 )
 
 $ErrorActionPreference = 'Continue'
 
 $repo = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $repo 'src\WinMotion\WinMotion.csproj'
-$exeDir = Join-Path $repo 'src\WinMotion\bin\Release\net10.0-windows'
+# E2E/harness builds go to a private directory, NEVER over the deployed
+# src\WinMotion\bin\Release output: running a script with no instance active used to
+# silently rebuild and overwrite the binaries the user had installed.
+$exeDir = Join-Path $repo 'artifacts\e2e'
 $exe = Join-Path $exeDir 'WinMotion.exe'
 $demo = Join-Path $exeDir 'WinMotionDemo.exe'
 $stateDir = Join-Path $env:LOCALAPPDATA 'WinMotion'
@@ -73,11 +82,30 @@ function Read-From {
     }
 }
 
+# A running instance owns the single-instance lock AND the bin binaries. Building over
+# it fails, and the smoke run must measure OUR build, so a pre-existing instance is
+# either explicitly released (-QuitRunning) or the script exits without touching it.
+if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
+    if (-not $QuitRunning) {
+        Write-Output 'VERIFY-FAIL (a WinMotion instance is already running — pass -QuitRunning to ask it to exit)'
+        exit 9
+    }
+    & $exe --quit | Out-Null
+    for ($i = 0; $i -lt 40; $i++) {
+        if (-not (Get-Process WinMotion -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
+        Write-Output 'VERIFY-FAIL (a WinMotion instance is running and did not exit — close it and retry)'
+        exit 9
+    }
+}
+
 # ---------------------------------------------------------------- 1. build
 if (-not $SkipBuild) {
     $dotnet = Resolve-DotNet
     Write-Output '== build =='
-    $build = & $dotnet build $project -c Release --nologo 2>&1
+    $build = & $dotnet build $project -c Release -o $exeDir --nologo 2>&1
     $buildCode = $LASTEXITCODE
     if ($buildCode -ne 0) {
         $build | Select-Object -Last 25 | ForEach-Object { Write-Output "  $_" }
@@ -98,6 +126,16 @@ if (-not $SkipBuild) {
 
 if (-not (Test-Path $exe)) { Write-Output "VERIFY-FAIL (missing $exe)"; exit 2 }
 
+# Print the binary under test and refuse a stale output directory that does not match
+# the project's declared version.
+$declared = ([xml](Get-Content $project -Raw)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+$actual = (Get-Item $exe).VersionInfo.ProductVersion
+Write-Output "under test: $exe  version=$actual  csproj=$declared"
+if ($declared -and ($actual -notlike "$declared*")) {
+    Write-Output "VERIFY-FAIL (binary version '$actual' does not match csproj '$declared' — rebuild into $exeDir)"
+    exit 2
+}
+
 # ------------------------------------------------------------- 2. selftest
 Write-Output '== selftest =='
 if (Test-Path $selfTestLog) { Remove-Item $selfTestLog -Force }
@@ -115,14 +153,6 @@ Write-Output "  selftest: $selfSummary"
 
 # ---------------------------------------------------------------- 3. smoke
 Write-Output '== smoke =='
-
-# make sure we are measuring our own run, and that no stale instance is in the way
-if (Get-Process WinMotion -ErrorAction SilentlyContinue) {
-    & $exe --quit | Out-Null
-    Start-Sleep -Milliseconds 800
-    Get-Process WinMotion -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Milliseconds 400
-}
 
 $mark = 0
 if (Test-Path $log) { $mark = (Get-Item $log).Length }

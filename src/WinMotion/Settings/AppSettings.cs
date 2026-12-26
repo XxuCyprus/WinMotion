@@ -32,8 +32,9 @@ internal sealed class AppSettings
     /// app labels itself with said 340, so "reset to defaults" and "apply macOS" produced
     /// two different motions — 20ms apart, i.e. indistinguishable to a user but two
     /// different configs to a diff. One number, one source of truth: a fresh install IS
-    /// the macOS preset.</summary>
-    public int OpenDurationMs { get; set; } = 340;
+    /// the macOS preset. 480ms gives the icon→window flight a readable middle instead of
+    /// finishing most of its travel inside the first ~100ms.</summary>
+    public int OpenDurationMs { get; set; } = 480;
     /// <summary>
     /// A window transition is a physical object: it accelerates from rest, travels, and
     /// settles. That is a damped spring, not OutQuint — OutQuint covers 67% of the
@@ -213,13 +214,13 @@ internal sealed class AppSettings
         switch (preset)
         {
             case PresetMacos:
-                // 340ms, critically damped, and the seed is the dock icon itself (see
+                // 480ms, critically damped, and the seed is the dock icon itself (see
                 // ResolveOpenStartRect). OutQuint used to be here and it was the single
                 // worst thing about the open animation: 67% of the distance in the first
                 // fifth of the time, so the copy "teleported" most of the way and then
                 // crawled. A spring accelerates from rest — that is the difference
                 // between a window being placed and a rectangle being scaled.
-                s.OpenDurationMs = 340;
+                s.OpenDurationMs = 480;
                 s.OpenCurve = nameof(CurveKind.Spring);
                 s.StartScale = 0.42;
                 s.Overshoot = 0.0;
@@ -254,7 +255,7 @@ internal sealed class AppSettings
     public static readonly (string Label, string Value, string Desc)[] CurveOptions =
     {
         ("平滑减速", nameof(CurveKind.OutQuint),
-            "起步最快、末段极缓，像被吸进目标位置。macOS 打开窗口的手感。"),
+            "起步最快、末段极缓，像被吸进目标位置。"),
         ("柔和减速", nameof(CurveKind.OutCubic),
             "比平滑减速更松弛，收尾更软；大窗口用它不会显得仓促。"),
         ("急速减速", nameof(CurveKind.OutExpo),
@@ -263,10 +264,10 @@ internal sealed class AppSettings
             "起步和收尾都慢、中段加速，像被手托着放下去。"),
         ("缓冲停止", nameof(CurveKind.InOutQuart),
             "两端更慢、中段更急，落点几乎没有惯性。"),
-        ("弹簧回弹", nameof(CurveKind.Spring),
-            "从静止被弹簧拉动，末尾轻微过冲；回弹强度直接决定过冲多少。"),
+        ("弹簧", nameof(CurveKind.Spring),
+            "从静止被弹簧拉动；回弹 0% 为临界阻尼（macOS），大于 0% 出现回弹。"),
         ("轻微过冲", nameof(CurveKind.OutBack),
-            "冲过终点再退回一点，比弹簧更「硬」的存在感。"),
+            "冲过终点再退回一点，比弹簧更「硬」；过冲幅度同由回弹强度决定。"),
         ("匀速", nameof(CurveKind.Linear),
             "机械等速、没有加减速；只适合做对照，不建议日常使用。"),
     };
@@ -281,15 +282,15 @@ internal sealed class AppSettings
     }
 
     /// <summary>
-    /// Restores every user-facing preference to a factory state.
+    /// Restores every user-facing animation preference to a factory state.
     ///
     /// This is NOT the same operation as applying a preset, and the old UI was wrong to
-    /// show them as three peers: a preset writes five animation numbers, while this also
-    /// returns the minimize mode, the no-origin fallback and both switches — settings no
-    /// preset touches. <see cref="Enabled"/> is deliberately excluded: it is a runtime
-    /// switch owned by the tray menu, and silently re-enabling the whole app because
-    /// someone reset the animation numbers would be a surprise. Autostart is OS state,
-    /// not config, and is left alone for the same reason.
+    /// show them as three peers: a preset writes the animation numbers, while this also
+    /// returns the no-origin fallback and both switches — settings no preset touches.
+    /// <see cref="Enabled"/> is deliberately excluded: it is a runtime switch owned by
+    /// the tray menu. <see cref="MinimizeRestoreMode"/> is excluded for the same reason:
+    /// resetting animation numbers must not silently switch the user's minimize/restore
+    /// behavior back to Windows native. Autostart is OS state, not config.
     /// </summary>
     public static void ResetAll(AppSettings s)
     {
@@ -299,7 +300,6 @@ internal sealed class AppSettings
         s.StartScale = d.StartScale;
         s.Overshoot = d.Overshoot;
         s.StartOpacity = d.StartOpacity;
-        s.MinimizeRestoreMode = d.MinimizeRestoreMode;
         s.MinimizeDurationMs = d.MinimizeDurationMs;
         s.UnknownOriginFallback = d.UnknownOriginFallback;
         s.CardEnabled = d.CardEnabled;
@@ -310,20 +310,6 @@ internal sealed class AppSettings
     /// into config.json as a second source of truth for the same setting).</summary>
     [JsonIgnore]
     public CurveKind OpenCurveKind => ParseCurve(OpenCurve);
-
-    /// <summary>Overshoot a bounce curve needs to actually bounce.</summary>
-    public const double BounceSeed = 0.12;
-
-    /// <summary>
-    /// A "spring" curve with overshoot 0 is a straight line: the easing math is correct
-    /// and the flight still reads as a plain ease-out. Measured in the field — the user's
-    /// own config had OpenCurve=Spring with Overshoot=0, and the honest conclusion from
-    /// watching it was "调曲线一点用都没有". Selecting a bounce curve must therefore
-    /// seed a real bounce the first time.
-    /// A pure function so the rule is regression-tested instead of living in a UI branch.
-    /// </summary>
-    public static double SeedOvershoot(CurveKind kind, double requested)
-        => IsElastic(kind) && requested < 0.02 ? BounceSeed : requested;
 
     public static bool IsElastic(CurveKind kind)
         => kind is CurveKind.Spring or CurveKind.OutBack;

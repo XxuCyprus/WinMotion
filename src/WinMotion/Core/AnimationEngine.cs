@@ -8,6 +8,46 @@ internal sealed class AnimSpec
     public required IntPtr SourceHwnd;
     public required DRect From;
 
+    /// <summary>Overlay layer hosting the thumbnail for this flight (hot/topmost layers
+    /// only). Read by the animator to repair a layer that was parked/lowered while the
+    /// flight is still in the air.</summary>
+    public OverlayHost? Host;
+
+    /// <summary>Set by the animator thread when a periodic z-order check is due; drained on
+    /// the watcher thread in <see cref="Pump"/> so SetWindowPos never runs cross-thread.</summary>
+    public volatile bool HostLevelCheckPending;
+    public string HostLevelPhase = "";
+    /// <summary>Watcher thread callback that moves this flight onto another hot host when
+    /// the current one fails two consecutive level checks and the show retry.</summary>
+    public Action<AnimSpec, string>? HostFailover;
+    public volatile bool HostFailoverPending;
+    public volatile string HostFailoverPhase = "";
+    public int HostLevelFailures;
+    public bool HostFailoverTried;
+    /// <summary>Icon-lead layer driven from the frame loop with the copy's own easing so
+    /// the two never drift apart in either clock or trajectory.</summary>
+    public volatile IconLeadCard? Lead;
+
+    /// <summary>True for a minimize flight: geometry/opacity are evaluated as the exact
+    /// time-reverse of the restore curve so minimize reads as restore played backwards.</summary>
+    public bool Mirror;
+
+    /// <summary>Last fraction of the flight during which the copy stays on the icon while
+    /// fading out to zero (mirror of <see cref="FadeInFraction"/> on restore).</summary>
+    public double FadeOutFraction;
+
+    /// <summary>Copies the previous spec's actual on-screen state into this one when a
+    /// reversal is retargeted onto the SAME thumbnail: position, opacity and velocity
+    /// continue instead of restarting from stale fields.</summary>
+    public void SeedContinuity(DRect pushedRect, byte opacity, DVec velocity, double frameAtMs)
+    {
+        PushedRect = pushedRect;
+        NoteOpacity(opacity);
+        lock (_velGate) _lastVelocity = velocity;
+        _frameRect = pushedRect;
+        _frameAtMs = frameAtMs;
+    }
+
     private DRect _to;
     private readonly object _toGate = new();
 
@@ -207,6 +247,9 @@ internal sealed class AnimationEngine : IDisposable
         public required long Id;
         public required IntPtr Thumb;
         public required AnimSpec Spec;
+        /// <summary>Serialises a frame of THIS animation against a mid-flight Retarget
+        /// (different gestures retarget independently, so one lock per animation).</summary>
+        public readonly object Sync = new();
         public required double StartMs;
         public Action<bool>? OnCompleted;
         /// <summary>
@@ -365,6 +408,7 @@ internal sealed class AnimationEngine : IDisposable
         // ever drawn", so it fell back to the settings value while the screen showed full
         // opacity: one frame at 255, then 89 → the flash at the moment of a reversal.
         spec.NoteOpacity(bytes);
+        EnsureHostLevel(spec, "takeoff");
     }
 
     /// <summary>
@@ -390,6 +434,51 @@ internal sealed class AnimationEngine : IDisposable
         _ = NativeMethods.DwmUpdateThumbnailProperties(thumb, ref props);
     }
 
+    /// <summary>Moves an already-running flight onto a fresh thumbnail on another host.
+    /// The new copy is painted at the exact current frame before the old one is
+    /// unregistered, and the animator continues with the same clock, progress and
+    /// spec — only the destination layer changes.</summary>
+    public bool SwapThumb(long id, IntPtr oldThumb, IntPtr newThumb, OverlayHost newHost, DRect rect, byte opacity)
+    {
+        ActiveAnim? found = null;
+        lock (_gate)
+        {
+            for (var i = 0; i < _active.Count; i++)
+            {
+                if (_active[i].Id != id) { continue; }
+                found = _active[i];
+                break;
+            }
+        }
+        if (found == null || oldThumb == IntPtr.Zero || newThumb == IntPtr.Zero) return false;
+        lock (found.Sync)
+        {
+            if (found.Done || found.Thumb != oldThumb) return false;
+            var props = new NativeMethods.DWM_THUMBNAIL_PROPERTIES
+            {
+                dwFlags = NativeMethods.DWM_TNP_RECTDESTINATION
+                          | NativeMethods.DWM_TNP_OPACITY
+                          | NativeMethods.DWM_TNP_VISIBLE
+                          | NativeMethods.DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination = ToHostRect(rect),
+                opacity = opacity,
+                fVisible = 1,
+                fSourceClientAreaOnly = 0,
+            };
+            if (NativeMethods.DwmUpdateThumbnailProperties(newThumb, ref props) != 0) return false;
+            _registered[newThumb] = 0;
+            found.Thumb = newThumb;
+            found.Spec.Host = newHost;
+            found.Spec.HostLevelFailures = 0;
+            found.Spec.HostFailoverTried = false;
+            found.Spec.HostFailoverPending = false;
+            found.UpdateFailures = 0;
+        }
+        _registered.TryRemove(oldThumb, out _);
+        _ = NativeMethods.DwmUnregisterThumbnail(oldThumb);
+        return true;
+    }
+
     /// <summary>Called on the watcher thread. Returns the animation id.</summary>
     public long Play(IntPtr thumb, AnimSpec spec, Action<bool>? onCompleted)
     {
@@ -405,6 +494,50 @@ internal sealed class AnimationEngine : IDisposable
         lock (_gate) _active.Add(anim);
         _wake.Release();
         return anim.Id;
+    }
+
+    /// <summary>
+    /// Reverses a running flight IN PLACE: keeps the same DWM thumbnail handle and the
+    /// same overlay host, and only swaps the motion spec (timing restarts at zero from
+    /// the old copy's PushedRect / LastVelocity / LastOpacityBytes). The completion
+    /// callback stays the one registered by Play; its state holder is updated by the
+    /// caller. No re-register, no host switch — there is never a frame without a copy.
+    /// </summary>
+    public bool Retarget(long id, AnimSpec newSpec)
+    {
+        ActiveAnim? found = null;
+        lock (_gate)
+        {
+            for (var i = 0; i < _active.Count; i++)
+            {
+                if (_active[i].Id != id) continue;
+                found = _active[i];
+                break;
+            }
+        }
+        if (found == null) return false;
+        lock (found.Sync)
+        {
+            if (found.Done) return false;
+            var old = found.Spec;
+            var now = _clock.Elapsed.TotalMilliseconds;
+            newSpec.Host ??= old.Host;
+            newSpec.SeedContinuity(
+                old.PushedRect.IsValid ? old.PushedRect : old.From,
+                old.LastOpacityBytes,
+                old.LastVelocity,
+                now);
+            found.Spec = newSpec;
+            found.StartMs = now;
+            found.LastFrameMs = now;
+            found.TimeShiftMs = 0;
+            found.FrameAvgMs = 0;
+            found.FinalPushed = false;
+            found.UpdateFailures = 0;
+        }
+        _wake.Release();
+        EnsureHostLevel(newSpec, "retarget");
+        return true;
     }
 
     /// <summary>Called on the watcher thread. The completion callback still runs (ok=false).</summary>
@@ -561,6 +694,25 @@ internal sealed class AnimationEngine : IDisposable
     /// <summary>Runs on the host (watcher) thread via the overlay pump message.</summary>
     private void Pump()
     {
+        // Drained on the watcher thread: the animator only flags that a z-order check is
+        // due, so the SetWindowPos repair never blocks the frame loop behind the watcher.
+        ActiveAnim[] live;
+        lock (_gate) live = _active.ToArray();
+        foreach (var a in live)
+        {
+            var spec = a.Spec;
+            if (spec.HostLevelCheckPending)
+            {
+                spec.HostLevelCheckPending = false;
+                EnsureHostLevel(spec, spec.HostLevelPhase);
+            }
+            if (spec.HostFailoverPending)
+            {
+                spec.HostFailoverPending = false;
+                try { spec.HostFailover?.Invoke(spec, spec.HostFailoverPhase); }
+                catch (Exception ex) { Log.Info($"host failover error 0x{spec.SourceHwnd:X}: {ex.Message}"); }
+            }
+        }
         while (_completions.TryDequeue(out var c))
         {
             // natural completion: the caller decides when to unregister (it may want
@@ -667,6 +819,8 @@ internal sealed class AnimationEngine : IDisposable
 
                 foreach (var a in snapshot)
                 {
+                    lock (a.Sync)
+                    {
                     if (a.Done) continue;
                     var spec = a.Spec;
 
@@ -713,7 +867,7 @@ internal sealed class AnimationEngine : IDisposable
                                           | NativeMethods.DWM_TNP_VISIBLE
                                           | NativeMethods.DWM_TNP_SOURCECLIENTAREAONLY,
                                 rcDestination = ToHostRect(spec.To),
-                                opacity = ToByteOpacity(spec.EndOpacity),
+                                opacity = ToByteOpacity(spec.FadeOutFraction > 0 ? 0.0 : spec.EndOpacity),
                                 fVisible = 1,
                                 fSourceClientAreaOnly = 0,
                             };
@@ -725,11 +879,11 @@ internal sealed class AnimationEngine : IDisposable
                             {
                                 spec.PushedRect = spec.To;
                                 spec.NoteFrame(spec.To, now);
-                                spec.NoteOpacity(ToByteOpacity(spec.EndOpacity));
+                                spec.NoteOpacity(ToByteOpacity(spec.FadeOutFraction > 0 ? 0.0 : spec.EndOpacity));
                                 a.FinalPushed = true;
                                 a.UpdateFailures = 0;
                             }
-                            else if (++a.UpdateFailures >= 4)
+                            else if (++a.UpdateFailures >= 12)
                             {
                                 a.FinalPushed = true; // give up; the reveal re-aligns anyway
                             }
@@ -752,8 +906,7 @@ internal sealed class AnimationEngine : IDisposable
                     // the copy materialised a quarter of the way to the target, detached
                     // from the click point — the "起点不对 / 闪现" half of the complaint.
                     // Hold it ON the launch rect while it fades in, then fly.
-                    var fade = Math.Clamp(spec.FadeInFraction, 0.0, 0.3);
-                    var travel = TravelFor(p, fade);
+                    var travel = TravelAt(spec, p);
                     var target = spec.EffectiveTo(dt, travel);
                     DRect rect;
                     if (spec.Spring)
@@ -787,13 +940,26 @@ internal sealed class AnimationEngine : IDisposable
                     }
                     else
                     {
-                        var e = Easing.Evaluate(spec.Curve, travel, spec.Overshoot);
-                        // Land EXACTLY. A damped spring still carries ~0.2% residual at
-                        // p=0.99, which on a 700px window is a 1-2px snap at hand-over —
-                        // small, but it is precisely the kind of jump this engine promises
-                        // never to produce.
-                        if (travel >= 0.995) e = 1.0;
-                        rect = DRect.Lerp(spec.From, target, e);
+                        var e = EaseFor(spec, travel);
+                        // A mirrored flight is the exact reverse of the growing path:
+                        // interpolate from the same seed toward the same target with the
+                        // reversed eased progress, so restore(t) and minimize(1-t) are
+                        // the same rectangle at every instant.
+                        rect = spec.Mirror
+                            ? InterpolateGrow(target, spec.From, 1.0 - e)
+                            : InterpolateGrow(spec.From, target, e);
+                        // The icon lead rides the same frame, eased progress and geometry
+                        // as the copy; hold it opaque for the first 45%, then cross-fade
+                        // out by 85% while the DWM copy takes over.
+                        var lead = spec.Lead;
+                        if (lead != null)
+                        {
+                            var leadAlpha = p <= 0.45
+                                ? 1.0
+                                : Math.Clamp(1.0 - (p - 0.45) / 0.40, 0.0, 1.0);
+                            if (p >= 1.0) leadAlpha = 0.0;
+                            try { lead.StepAt(e, leadAlpha); } catch { }
+                        }
                     }
 
                     // Opacity rides the same eased progress as geometry (C1 continuous
@@ -801,23 +967,7 @@ internal sealed class AnimationEngine : IDisposable
                     // hard-coded "hold to 72%, then linear fade" was a second motion model
                     // that disagreed with the chosen curve and caused a visible step when a
                     // minimise was interrupted late.
-                    double opacity;
-                    if (spec.FadeOutStartFraction < 1.0 && spec.EndOpacity != spec.StartOpacity)
-                    {
-                        // Segmented fade: hold StartOpacity until the fraction, then fade
-                        // linearly to EndOpacity. Previously this field was declared and
-                        // never read, so the comment about "last 10%" was not true.
-                        var hold = Math.Clamp(spec.FadeOutStartFraction, 0.0, 1.0);
-                        var f = hold <= 0 ? 1.0 : Math.Clamp((p - hold) / Math.Max(1e-6, 1.0 - hold), 0.0, 1.0);
-                        opacity = spec.StartOpacity + (spec.EndOpacity - spec.StartOpacity) * f;
-                    }
-                    else
-                    {
-                        var e = spec.Spring ? travel : Easing.Evaluate(spec.Curve, travel, spec.Overshoot);
-                        opacity = spec.StartOpacity + (spec.EndOpacity - spec.StartOpacity) * e;
-                    }
-                    if (spec.FadeInFraction > 0)
-                        opacity *= Math.Min(1.0, p / Math.Clamp(spec.FadeInFraction, 0.0001, 0.3));
+                    var opacity = OpacityAt(spec, p, travel);
 
                     var props = new NativeMethods.DWM_THUMBNAIL_PROPERTIES
                     {
@@ -832,33 +982,24 @@ internal sealed class AnimationEngine : IDisposable
                     };
                     if (NativeMethods.DwmUpdateThumbnailProperties(a.Thumb, ref props) != 0)
                     {
-                        // A single failed update is NOT a dead thumbnail: DWM returns
-                        // transient errors while a busy source window rebuilds its surface,
-                        // and aborting on the first one ended the flight at ~80% — the copy
-                        // then vanished and the window popped in at 100%, which reads as a
-                        // coarse, jumping animation on exactly the heavy apps that hit it.
-                        // Only a sustained run of failures means the copy is really gone.
-                        if (++a.UpdateFailures >= 4)
-                        {
-                            lock (_gate)
-                            {
-                                if (a.Done) continue; // cancelled mid-frame — its callback already ran
-                                a.Done = true;
-                            }
-                            // thumbnail died (source window destroyed mid-flight): end early
-                            (finished ??= new List<ActiveAnim>()).Add(a);
-                        }
+                        // A rejected frame update is SKIPPED, never the end of the flight.
+                        // Completing early with Cancelled=false ran the landing at 67% of
+                        // the duration (measured 27f / 228ms for a 340ms flight) and the
+                        // real window popped to full size under the copy — the "闪现".
+                        // The flight completes on time; the landing frame retries below.
+                        a.UpdateFailures++;
+                        continue;
                     }
-                    else
-                    {
-                        a.UpdateFailures = 0;
-                        spec.FramesPushed++;
-                        spec.ActualMs = now - a.StartMs;
-                        spec.PushedRect = rect;
-                        spec.NoteFrame(rect, now);
-                        // the opacity this frame is actually visible with — a reversal
-                        // inherits it instead of popping back to the settings value
-                        spec.NoteOpacity(ToByteOpacity(opacity));
+                    a.UpdateFailures = 0;
+                    spec.FramesPushed++;
+                    spec.ActualMs = now - a.StartMs;
+                    spec.PushedRect = rect;
+                    spec.NoteFrame(rect, now);
+                    // the opacity this frame is actually visible with — a reversal
+                    // inherits it instead of popping back to the settings value
+                    spec.NoteOpacity(ToByteOpacity(opacity));
+                    if (spec.FramesPushed == 1 || spec.FramesPushed % 10 == 0)
+                        RequestHostLevel(spec, spec.FramesPushed == 1 ? "frame1" : "10f");
                     }
                 }
 
@@ -878,6 +1019,44 @@ internal sealed class AnimationEngine : IDisposable
         }
     }
 
+    internal static double TravelAt(AnimSpec spec, double p)
+    {
+        var fadeIn = Math.Clamp(spec.FadeInFraction, 0.0, 0.3);
+        var fadeOut = Math.Clamp(spec.FadeOutFraction, 0.0, 0.3);
+        return fadeOut > 0
+            ? Math.Clamp(p / Math.Max(1e-6, 1.0 - fadeOut), 0.0, 1.0)
+            : TravelFor(p, fadeIn);
+    }
+
+    /// <summary>Eased travel progress for one frame. A mirrored spec evaluates the curve
+    /// backwards (time-reversed), which is what makes minimize the exact reverse of
+    /// restore. Also snaps the last 0.5% to 1 so a damped tail never lands 1-2px short.</summary>
+    internal static double EaseFor(AnimSpec spec, double travel)
+    {
+        if (spec.Spring) return travel;
+        if (travel >= 0.995) return 1.0;
+        return spec.Mirror
+            ? 1.0 - Easing.Evaluate(spec.Curve, 1.0 - travel, spec.Overshoot)
+            : Easing.Evaluate(spec.Curve, travel, spec.Overshoot);
+    }
+
+    /// <summary>Geometry at eased progress <paramref name="e"/>. A growing rect
+    /// interpolates its WIDTH and HEIGHT in log space (steady perceived growth) while
+    /// its centre moves linearly; any other motion is a plain rect lerp. Pure, asserted
+    /// in SelfTest.</summary>
+    internal static DRect InterpolateGrow(DRect from, DRect target, double e)
+    {
+        if (from.W > 1 && from.H > 1 && target.W > from.W && target.H > from.H)
+        {
+            var w = from.W * Math.Pow(target.W / from.W, e);
+            var h = from.H * Math.Pow(target.H / from.H, e);
+            var cx = from.CenterX + (target.CenterX - from.CenterX) * e;
+            var cy = from.CenterY + (target.CenterY - from.CenterY) * e;
+            return new DRect(cx - w / 2, cy - h / 2, w, h);
+        }
+        return DRect.Lerp(from, target, e);
+    }
+
     /// <summary>
     /// Maps wall-clock progress to spatial progress: the first <paramref name="fadeIn"/>
     /// of the flight is spent materialising ON the launch rect, so the copy is never
@@ -888,6 +1067,101 @@ internal sealed class AnimationEngine : IDisposable
         var fade = Math.Clamp(fadeIn, 0.0, 0.3);
         if (fade <= 0) return Math.Clamp(p, 0.0, 1.0);
         return Math.Clamp((p - fade) / (1.0 - fade), 0.0, 1.0);
+    }
+
+    /// <summary>
+    /// Copy opacity at wall-clock progress <paramref name="p"/>. Segmented fade
+    /// (FadeOutStartFraction &lt; 1) holds StartOpacity until the fraction, then fades
+    /// linearly to EndOpacity; otherwise opacity rides the same eased progress as
+    /// geometry except when a spring hand-off is in progress. Pure, asserted in SelfTest.
+    /// </summary>
+    internal static double OpacityAt(AnimSpec spec, double p, double travel)
+    {
+        double opacity;
+        if (spec.FadeOutStartFraction < 1.0 && spec.EndOpacity != spec.StartOpacity)
+        {
+            var hold = Math.Clamp(spec.FadeOutStartFraction, 0.0, 1.0);
+            var f = hold <= 0 ? 1.0 : Math.Clamp((p - hold) / Math.Max(1e-6, 1.0 - hold), 0.0, 1.0);
+            opacity = spec.StartOpacity + (spec.EndOpacity - spec.StartOpacity) * f;
+        }
+        else
+        {
+            var e = EaseFor(spec, travel);
+            opacity = spec.StartOpacity + (spec.EndOpacity - spec.StartOpacity) * e;
+        }
+        if (spec.FadeInFraction > 0)
+            opacity *= Math.Min(1.0, p / Math.Clamp(spec.FadeInFraction, 0.0001, 0.3));
+        if (spec.FadeOutFraction > 0)
+            opacity *= Math.Clamp((1.0 - p) / Math.Clamp(spec.FadeOutFraction, 0.0001, 0.3), 0.0, 1.0);
+        return opacity;
+    }
+
+    /// <summary>Animator thread: flags a z-order check for the watcher thread instead of
+    /// calling SetWindowPos on a foreign window from here.</summary>
+    private void RequestHostLevel(AnimSpec spec, string phase)
+    {
+        if (spec.Host == null || !spec.Host.IsHotLayer || spec.HostLevelCheckPending) return;
+        spec.HostLevelPhase = phase;
+        spec.HostLevelCheckPending = true;
+        try { _host?.PostPump(); } catch { }
+    }
+
+    /// <summary>
+    /// A hot flight layer must stay topmost AND above the current foreground for the
+    /// whole flight. One failed check raises immediately; a second consecutive failure
+    /// retries through the full show-and-verify path; if that still fails the flight is
+    /// moved onto another hot host by <see cref="AnimSpec.HostFailover"/> (scheduled on
+    /// the watcher thread through Pump so no SetWindowPos runs on the animator).
+    /// </summary>
+    internal static bool EnsureHostLevel(AnimSpec spec, string phase)
+    {
+        var host = spec.Host;
+        if (host == null || !host.IsHotLayer) return true;
+        try
+        {
+            var fg = NativeMethods.GetForegroundWindow();
+            var topmost = OverlayHost.IsTopmost(host.Handle);
+            var above = OverlayHost.HostAboveForeground(host, fg);
+            if (topmost && above)
+            {
+                spec.HostLevelFailures = 0;
+                return true;
+            }
+            spec.HostLevelFailures++;
+            if (spec.HostLevelFailures == 1)
+            {
+                host.RaiseHot();
+                Log.Info($"z-repair 0x{spec.SourceHwnd:X} phase={phase} frames={spec.FramesPushed} "
+                         + $"topmost={topmost} aboveFg={above} fg=0x{fg.ToInt64():X} -> raised");
+                return false;
+            }
+            if (!spec.HostFailoverTried)
+            {
+                if (host.TryShowForFlight(fg, claimed: true, out var why))
+                {
+                    spec.HostLevelFailures = 0;
+                    Log.Info($"z-repair 0x{spec.SourceHwnd:X} phase={phase} frames={spec.FramesPushed} "
+                             + $"topmost={topmost} aboveFg={above} -> retried ok ({why})");
+                    return true;
+                }
+                spec.HostFailoverTried = true;
+                spec.HostFailoverPending = true;
+                spec.HostFailoverPhase = phase;
+                Log.Info($"z-repair 0x{spec.SourceHwnd:X} phase={phase} frames={spec.FramesPushed} "
+                         + $"topmost={topmost} aboveFg={above} -> failover requested ({why})");
+                try { host.PostPump(); } catch { }
+                return false;
+            }
+            host.RaiseHot();
+            Log.Info($"z-repair 0x{spec.SourceHwnd:X} phase={phase} frames={spec.FramesPushed} "
+                     + $"topmost={topmost} aboveFg={above} -> still broken after failover");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"z-repair check failed 0x{spec.SourceHwnd:X}: {ex.Message}");
+            return false;
+        }
     }
 
     private NativeMethods.RECT ToHostRect(DRect r)    {

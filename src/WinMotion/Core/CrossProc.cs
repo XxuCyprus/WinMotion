@@ -173,6 +173,24 @@ internal static class CrossProc
 
     private static object GateFor(IntPtr hwnd) => HwndGates.GetOrAdd(hwnd, _ => new object());
 
+    /// <summary>Drops the per-hwnd bookkeeping once the window is gone and has no job
+    /// queued or running. Without this the gate/state dictionaries grew for the whole
+    /// session (one entry per hwnd ever dimmed) and a recycled handle inherited state
+    /// from a dead window.</summary>
+    public static void Forget(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        if (States.TryGetValue(hwnd, out var st))
+        {
+            lock (st.Gate)
+            {
+                if (st.Running || st.Pending.Count > 0) return;
+                States.TryRemove(hwnd, out _);
+            }
+        }
+        HwndGates.TryRemove(hwnd, out _);
+    }
+
     /// <summary>Is the write currently in flight for this hwnd stuck for over
     /// <paramref name="ms"/>? Only true while that exact hwnd's job blocks its lane.</summary>
     public static bool IsStalledFor(IntPtr hwnd, int ms = 3000)

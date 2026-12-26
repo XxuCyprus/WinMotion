@@ -19,23 +19,37 @@ internal sealed class WinEventWatcher : IDisposable
         public Action<IntPtr, int>? ObjectShow;
         public Action<IntPtr>? ObjectHide;
         public Action<IntPtr>? ObjectDestroy;
-        public Action<IntPtr>? MinimizeStart;
-        public Action<IntPtr>? MinimizeEnd;
+        public Action<IntPtr, int>? MinimizeStart;
+        /// <summary>Second argument is the event's own dwmsEventTime: an existing-window
+        /// ghost must prove its cover predates the activation EVENT, not the handler tick.</summary>
+        public Action<IntPtr, int>? MinimizeEnd;
         /// <summary>EVENT_OBJECT_UNCLOAKED — UWP content finished assembling; the
         /// deferred open animation takes off here.</summary>
         public Action<IntPtr>? ObjectUncloak;
-        public Action<IntPtr>? Foreground;
+        public Action<IntPtr, int>? Foreground;
         public Action? Ready;
     }
 
     private volatile OverlayHost? _host;
+    private OverlayHost[] _hotHosts = Array.Empty<OverlayHost>();
+    private volatile OverlayHost? _quietHost;
     private volatile OverlayHost? _parkHost;
+    private volatile OverlayHost? _coverHost;
     /// <summary>Set on the watcher thread, polled from the caller thread — volatile so
     /// the wait loop cannot be hoisted.</summary>
     public OverlayHost? Host => _host;
-    /// <summary>Separate layer for the pre-parked copy: moving the flight layer for a
+    /// <summary>Hot (topmost) flight layers: minimize, restore and claimed opens; a
+    /// small pool so two concurrent flights keep independent z-order.</summary>
+    public OverlayHost[] HotHosts => _hotHosts;
+    /// <summary>Quiet (normal-band) layer for background/MovedOn opens.</summary>
+    public OverlayHost? QuietHost => _quietHost;
+    /// <summary>Separate layer for the pre-parked copy: moving a flight layer for a
     /// landing must never move the parked copy (and vice versa).</summary>
     public OverlayHost? ParkHost => _parkHost;
+    /// <summary>Dedicated topmost layer for the pre-press cover. Kept OUT of the flight
+    /// pool: a long-lived cover (up to 4s for a cold start) must never occupy one of the
+    /// two hot flight hosts and make a later flight share a host with a demotable one.</summary>
+    public OverlayHost? CoverHost => _coverHost;
     public EventHandlers Handlers { get; } = new();
     public ClickTracker Clicks { get; } = new();
 
@@ -133,10 +147,18 @@ internal sealed class WinEventWatcher : IDisposable
     private void ThreadMainInner()
     {
         _threadId = KernelGetCurrentThreadId();
-        _host = new OverlayHost();
-        var dummy = _host!.Handle; // force handle creation on this thread
-        _parkHost = new OverlayHost();
+        var hot1 = new OverlayHost(topmost: true);
+        var hot2 = new OverlayHost(topmost: true);
+        _ = hot1.Handle; // force handle creation on this thread
+        _ = hot2.Handle;
+        _host = hot1;
+        _hotHosts = new[] { hot1, hot2 };
+        _quietHost = new OverlayHost(topmost: false);
+        _ = _quietHost.Handle;
+        _parkHost = new OverlayHost(topmost: false);
         _ = _parkHost.Handle;
+        _coverHost = new OverlayHost(topmost: true);
+        _ = _coverHost.Handle;
 
         var hooksOk = InstallHooks();
         if (hooksOk == 0)
@@ -198,8 +220,11 @@ internal sealed class WinEventWatcher : IDisposable
             Clicks.Stop();
             foreach (var hook in _hooks) NativeMethods.UnhookWinEvent(hook);
             _hooks.Clear();
+            _coverHost?.Dispose();
             _parkHost?.Dispose();
+            _quietHost?.Dispose();
             _host!.Dispose();
+            foreach (var h in _hotHosts) if (!ReferenceEquals(h, _host)) h.Dispose();
         }
     }
 
@@ -214,8 +239,11 @@ internal sealed class WinEventWatcher : IDisposable
     private void OnWinEvent(IntPtr hHook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (_stop) return;
-        Guardian.Touch();
+        // Filter BEFORE the guardian heartbeat: non-window objects (carets, menus,
+        // selection, ...) are a large share of the event flood and the heartbeat is a
+        // syscall — paying it for events that are dropped one line later is waste.
         if (idObject != NativeMethods.OBJID_WINDOW || hwnd == IntPtr.Zero) return;
+        Guardian.Touch();
 
         try
         {
@@ -247,17 +275,17 @@ internal sealed class WinEventWatcher : IDisposable
                         Log.Debug($"minimize-start 0x{hwnd:X} "
                                   + $"[{WindowHelpers.GetProcessName(hwnd)}|{WindowHelpers.GetClassName(hwnd)}]"
                                   + ClickAge());
-                    Handlers.MinimizeStart?.Invoke(hwnd);
+                    Handlers.MinimizeStart?.Invoke(hwnd, unchecked((int)time));
                     break;
 
                 case NativeMethods.EVENT_SYSTEM_MINIMIZEEND:
                     if (Log.Verbose)
                         Log.Debug($"minimize-end 0x{hwnd:X} [{WindowHelpers.GetProcessName(hwnd)}]" + ClickAge());
-                    Handlers.MinimizeEnd?.Invoke(hwnd);
+                    Handlers.MinimizeEnd?.Invoke(hwnd, unchecked((int)time));
                     break;
 
                 case NativeMethods.EVENT_SYSTEM_FOREGROUND:
-                    if (WindowFilter.IsTopLevel(hwnd)) Handlers.Foreground?.Invoke(hwnd);
+                    if (WindowFilter.IsTopLevel(hwnd)) Handlers.Foreground?.Invoke(hwnd, unchecked((int)time));
                     break;
 
                 case NativeMethods.EVENT_OBJECT_UNCLOAKED:
